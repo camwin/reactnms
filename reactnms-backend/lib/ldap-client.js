@@ -389,11 +389,27 @@ export async function ldapSearchDn(target, bindDn, bindPassword, base, filter, t
   }
 }
 
-async function searchHasEntry(conn, messageId, base, filter, scope, timeoutMs) {
-  const query = searchMessage(messageId, base, filter, scope);
+async function searchHasEntry(conn, messageId, base, filter, scope, timeoutMs, attributes) {
+  const query = searchMessage(messageId, base, filter, scope, attributes);
   if (!query) return false;
   const found = await requestSearch(conn, query, timeoutMs);
   return found.names.length > 0;
+}
+
+function ouContainer(dn) {
+  return normDn(dn).startsWith('ou=');
+}
+
+async function primaryGroupMatch(conn, userDn, groupDn) {
+  const userQuery = searchMessage(8, userDn, '(objectClass=*)', 0, ['primaryGroupID']);
+  const groupQuery = searchMessage(9, groupDn, '(objectClass=*)', 0, ['objectSid']);
+  if (!userQuery || !groupQuery) return false;
+  const user = await requestSearch(conn, userQuery, 8000);
+  const group = await requestSearch(conn, groupQuery, 8000);
+  const rid = primaryRid(user.entries?.[0]?.attributes?.primarygroupid);
+  const sid = group.entries?.[0]?.attributes?.objectsid?.[0];
+  const groupRid = sidRid(sid);
+  return rid != null && groupRid != null && rid === groupRid;
 }
 
 export async function authenticateDirectory({ url, username, password, mode, baseDn, groupDn, userFilter, bindDn, bindPassword }) {
@@ -425,11 +441,27 @@ export async function authenticateDirectory({ url, username, password, mode, bas
       if (found.code === 32) return { ok: false, error: 'The search base DN was not found' };
       return { ok: false, error: 'No directory account matched' };
     }
-    const memberOf = `(&${filter}(memberOf=${group}))`;
-    let inGroup = await searchHasEntry(conn, 3, baseDn, memberOf, 2, 8000);
-    if (!inGroup) inGroup = await searchHasEntry(conn, 4, groupDn, `(member=${escapeFilter(userDn)})`, 0, 8000);
-    if (!inGroup) inGroup = await searchHasEntry(conn, 5, groupDn, `(uniqueMember=${escapeFilter(userDn)})`, 0, 8000);
-    if (!inGroup) return { ok: false, error: 'This account is not in the required group' };
+    let inGroup = false;
+    if (ouContainer(groupDn)) {
+      inGroup = underDn(userDn, groupDn);
+    } else {
+      const memberOf = `(&${filter}(memberOf=${group}))`;
+      inGroup = await searchHasEntry(conn, 3, baseDn, memberOf, 2, 8000);
+      if (!inGroup) inGroup = await searchHasEntry(conn, 4, groupDn, `(member=${escapeFilter(userDn)})`, 0, 8000);
+      if (!inGroup) inGroup = await searchHasEntry(conn, 5, groupDn, `(uniqueMember=${escapeFilter(userDn)})`, 0, 8000);
+      if (!inGroup) inGroup = await searchHasEntry(conn, 6, groupDn, `(memberUid=${escapeFilter(user)})`, 0, 8000);
+      if (!inGroup && mode === 'ad') {
+        const chain = `(&${filter}(memberOf:1.2.840.113556.1.4.1941:=${group}))`;
+        inGroup = await searchHasEntry(conn, 7, baseDn, chain, 2, 8000);
+        if (!inGroup) {
+          inGroup = await searchHasEntry(conn, 10, groupDn, `(member:1.2.840.113556.1.4.1941:=${escapeFilter(userDn)})`, 0, 8000);
+        }
+        if (!inGroup) inGroup = await primaryGroupMatch(conn, userDn, groupDn);
+      }
+    }
+    if (!inGroup) {
+      return { ok: false, error: ouContainer(groupDn) ? 'This account is not under the required OU' : 'This account is not in the required group' };
+    }
   } catch (err) {
     return { ok: false, error: connectionError(err) };
   } finally {

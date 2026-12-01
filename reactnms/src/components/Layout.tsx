@@ -3,7 +3,7 @@ import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { Activity, Bell, History, LayoutDashboard, Menu, Radar, ScrollText, Search, Server, Settings, Waypoints } from 'lucide-react';
 import { DiscoveryRibbon } from '@/components/nms/discovery-ribbon';
 import { GlobalSearch } from '@/components/nms/global-search';
-import { fetchActiveAlerts, fetchHealth } from '@/lib/api';
+import { fetchActiveAlerts, fetchAuthSession, fetchBranding, fetchHealth, logout } from '@/lib/api';
 import { cn } from '@/lib/cn';
 
 const NAV = [
@@ -23,6 +23,8 @@ export default function Layout() {
   const path = useLocation().pathname;
   const [live, setLive] = useState<boolean | null>(null);
   const [openAlerts, setOpenAlerts] = useState(0);
+  const [who, setWho] = useState('');
+  const [networkName, setNetworkName] = useState('Network');
   const [menuPath, setMenuPath] = useState<string | null>(null);
   const menuOpen = menuPath === path;
   const menuRef = useRef<HTMLDivElement>(null);
@@ -35,6 +37,13 @@ export default function Layout() {
     window.addEventListener('pointerdown', onPointer);
     return () => window.removeEventListener('pointerdown', onPointer);
   }, [menuOpen]);
+
+  useEffect(() => {
+    let cancel = false;
+    fetchAuthSession().then((session) => { if (!cancel) setWho(session.username || ''); }).catch(() => { if (!cancel) setWho(''); });
+    fetchBranding().then((brand) => { if (!cancel) setNetworkName(brand.networkName || 'Network'); }).catch(() => undefined);
+    return () => { cancel = true; };
+  }, []);
 
   useEffect(() => {
     let cancel = false;
@@ -70,10 +79,22 @@ export default function Layout() {
             <Mark />
             <div className="leading-none">
               <div className="text-sm font-semibold">ReactNMS</div>
-              <div className="mt-1 font-mono text-xs text-faint">Network</div>
+              <div className="mt-1 font-mono text-xs text-faint">{networkName || 'Network'}</div>
             </div>
           </div>
           <div className="flex items-center gap-2">
+            {who ? (
+              <div className="flex items-center gap-2">
+                <span className="max-w-32 truncate font-mono text-xs text-muted" title={who}>{who}</span>
+                <button
+                  type="button"
+                  className="min-h-11 text-sm text-muted hover:text-fg"
+                  onClick={() => { logout().finally(() => window.location.assign('/login')); }}
+                >
+                  Sign out
+                </button>
+              </div>
+            ) : null}
             <GlobalSearch />
             <div className="flex items-center gap-2 font-mono text-xs text-muted">
               <span

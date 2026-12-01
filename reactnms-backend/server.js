@@ -16,6 +16,9 @@ import { createEventStore, interfaceTitle } from './lib/device-events.js';
 import { createPollStats } from './lib/poll-stats.js';
 import { createSyslogStore, normalizeSyslogConfig, parseSyslog } from './lib/syslog.js';
 import { decryptSecret, encryptSecret, loadKey, normalizeServiceAccount, publicServiceAccount } from './lib/secret-box.js';
+import { counterHistory, ensureCounterTables, recordCounters, thinSeries } from './lib/counter-history.js';
+import { applyCiscoStack, applyInterfaceMap, buildStack } from './lib/stacks.js';
+import { intentDiffs } from './lib/intent.js';
 import { DEVICE_TYPES, deviceTypeFromDescr, normalizeDeviceType, runBackup } from './lib/config-backup.js';
 import { createCatalog } from './lib/catalog.js';
 import { classifyEvents, interfaceErrorRows } from './lib/device-errors.js';
@@ -93,6 +96,7 @@ const PUBLIC_API = new Set([
   'POST /api/auth/logout',
   'GET /api/auth/sso/start',
   'GET /api/auth/sso/callback',
+  'GET /api/branding',
 ]);
 
 app.use((req, res, next) => {
@@ -120,7 +124,8 @@ let discoveryConfig = {
   netbox: { url: '', token: '', tag: '', role: '', region: '' },
   deviceCreds: {},
   topologyDefaultSite: '',
-  serviceAccount: { enabled: false, username: '', deviceType: 'cisco_ios', passwordEnc: '', enableEnc: '' },
+  serviceAccount: { enabled: false, username: '', deviceType: 'cisco_ios', passwordEnc: '', enableEnc: '', jumpHost: '', jumpUser: '', jumpPasswordEnc: '' },
+  branding: { networkName: 'Network', favicon: '' },
   backupSchedule: { enabled: false, cron: '0 2 * * *', lastRun: null, lastError: '' },
   syslog: { enabled: false, port: 5514, retainDays: 14, maxRows: 100000 },
   deviceCli: {},
@@ -167,6 +172,14 @@ discoveryConfig.backupSchedule = {
   lastRun: discoveryConfig.backupSchedule?.lastRun || null,
   lastError: typeof discoveryConfig.backupSchedule?.lastError === 'string' ? discoveryConfig.backupSchedule.lastError : '',
 };
+function normalizeBranding(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const networkName = String(src.networkName || 'Network').trim().slice(0, 48) || 'Network';
+  let favicon = String(src.favicon || '').trim().slice(0, 300);
+  if (favicon && !/^https?:\/\//i.test(favicon) && !favicon.startsWith('/')) favicon = '';
+  return { networkName, favicon };
+}
+discoveryConfig.branding = normalizeBranding(discoveryConfig.branding);
 if (plainServiceSecret) saveConfig();
 
 function ignorePatterns() {
@@ -785,11 +798,27 @@ app.post('/api/discovery/scan', (req, res) => {
 });
 
 app.get('/api/discovery/results', (_req, res) => {
+  const results = (discoveryConfig.results || []).map((device) => {
+    const stack = loadStack(device.ip);
+    const count = stack?.members?.length || 0;
+    if (count < 2) return device;
+    return { ...device, stackCount: count, stackRing: stack.ring || 'unknown' };
+  });
   res.json({
     lastRun: discoveryConfig.lastRun,
-    count: discoveryConfig.results.length,
-    results: discoveryConfig.results,
+    count: results.length,
+    results,
   });
+});
+
+app.get('/api/branding', (_req, res) => {
+  res.json(normalizeBranding(discoveryConfig.branding));
+});
+
+app.post('/api/settings/branding', (req, res) => {
+  discoveryConfig.branding = normalizeBranding(req.body || {});
+  saveConfig();
+  res.json(discoveryConfig.branding);
 });
 
 function sameText(a, b) {
@@ -1005,6 +1034,8 @@ import Database from 'better-sqlite3';
 
 const db = new Database(DB_FILE);
 db.pragma('journal_mode = WAL');
+ensureCounterTables(db);
+db.exec(`CREATE TABLE IF NOT EXISTS device_stack (ip TEXT PRIMARY KEY, doc TEXT NOT NULL, at INTEGER NOT NULL);`);
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS interface_selections (
@@ -1104,32 +1135,61 @@ function recordTraffic(ip, interfaces) {
       outOctets: iface.outOctets || 0,
     });
   });
-  if (rows.length) tx(rows);
-  // Simple rollup: every minute, aggregate last minute into traffic_1m
-  rollup1m();
+  if (rows.length) {
+    tx(rows);
+    rollup1m(ip, rows.map((row) => row.ifIndex), now);
+  }
 }
 
-function rollup1m() {
-  const cutoff = Date.now() - 60_000;
-  const recent = db.prepare(`
-    SELECT ip, if_index, 
-           (t / 60000) * 60000 as bucket,
-           AVG(in_octets) as in_octets,
-           AVG(out_octets) as out_octets
-    FROM traffic_raw
-    WHERE t >= ?
-    GROUP BY ip, if_index, bucket
-  `).all(cutoff);
-  const upsert = db.prepare(`
-    INSERT OR REPLACE INTO traffic_1m (ip, if_index, bucket, in_octets, out_octets)
-    VALUES (?, ?, ?, ?, ?)
-  `);
-  const tx = db.transaction((rows) => {
-    for (const r of rows) upsert.run(r.ip, r.if_index, r.bucket, Math.round(r.in_octets), Math.round(r.out_octets));
+let trafficSql = null;
+function trafficStatements() {
+  if (trafficSql) return trafficSql;
+  trafficSql = {
+    recent: db.prepare(`
+      SELECT (t / 60000) * 60000 AS bucket,
+             AVG(in_octets) AS in_octets,
+             AVG(out_octets) AS out_octets
+      FROM traffic_raw
+      WHERE ip = ? AND if_index = ? AND t >= ?
+      GROUP BY bucket
+    `),
+    upsert: db.prepare(`
+      INSERT OR REPLACE INTO traffic_1m (ip, if_index, bucket, in_octets, out_octets)
+      VALUES (?, ?, ?, ?, ?)
+    `),
+    pruneRaw: db.prepare(`
+      DELETE FROM traffic_raw WHERE rowid IN (
+        SELECT rowid FROM traffic_raw WHERE ip = ? AND if_index = ? AND t < ? LIMIT ?
+      )
+    `),
+    prune1m: db.prepare(`
+      DELETE FROM traffic_1m WHERE rowid IN (
+        SELECT rowid FROM traffic_1m WHERE ip = ? AND if_index = ? AND bucket < ? LIMIT ?
+      )
+    `),
+  };
+  return trafficSql;
+}
+
+// Per interface, and capped. A WHERE t < ? without ip scans every sample and stalls API requests.
+function rollup1m(ip, indexes, now = Date.now()) {
+  const unique = [...new Set((indexes || []).map(String))];
+  if (!unique.length) return;
+  const sql = trafficStatements();
+  const cutoff = now - 60_000;
+  const rawCutoff = now - 2 * 3600 * 1000;
+  const minuteCutoff = now - 31 * 24 * 3600 * 1000;
+  const tx = db.transaction((list) => {
+    for (const index of list) {
+      for (const bucket of sql.recent.all(ip, index, cutoff)) {
+        if (bucket.bucket == null) continue;
+        sql.upsert.run(ip, index, bucket.bucket, Math.round(bucket.in_octets), Math.round(bucket.out_octets));
+      }
+      sql.pruneRaw.run(ip, index, rawCutoff, 100);
+      sql.prune1m.run(ip, index, minuteCutoff, 40);
+    }
   });
-  if (recent.length) tx(recent);
-  // Prune raw older than 2 hours
-  db.prepare('DELETE FROM traffic_raw WHERE t < ?').run(Date.now() - 2 * 3600 * 1000);
+  tx(unique);
 }
 
 app.get('/api/devices/:ip/selections', (req, res) => {
@@ -1241,6 +1301,9 @@ function purgeDeviceAddress(ip) {
     'DELETE FROM interface_descriptions WHERE ip = ?',
     'DELETE FROM traffic_raw WHERE ip = ?',
     'DELETE FROM traffic_1m WHERE ip = ?',
+    'DELETE FROM counter_raw WHERE ip = ?',
+    'DELETE FROM counter_1m WHERE ip = ?',
+    'DELETE FROM device_stack WHERE ip = ?',
     'DELETE FROM devices WHERE ip = ?',
     'DELETE FROM interfaces WHERE ip = ?',
     'DELETE FROM active_alerts WHERE device_ip = ?',
@@ -1286,8 +1349,9 @@ app.get('/api/devices/:ip/traffic', (req, res) => {
   const resolution = req.query.res || 'raw'; // raw | 1m
   const toUse = indexes.length ? indexes : getSelections(ip);
   const series = {};
-  const table = resolution === '1m' ? 'traffic_1m' : 'traffic_raw';
-  const timeCol = resolution === '1m' ? 'bucket' : 't';
+  const use1m = resolution === '1m' || to - from > 2 * 3600 * 1000;
+  const table = use1m ? 'traffic_1m' : 'traffic_raw';
+  const timeCol = use1m ? 'bucket' : 't';
   const stmt = db.prepare(`
     SELECT ${timeCol} as t, in_octets as "in", out_octets as "out"
     FROM ${table}
@@ -1295,21 +1359,29 @@ app.get('/api/devices/:ip/traffic', (req, res) => {
     ORDER BY ${timeCol}
   `);
   toUse.forEach((idx) => {
-    series[idx] = stmt.all(ip, idx, from, to);
+    series[idx] = thinSeries(stmt.all(ip, idx, from, to));
   });
   res.json(series);
 });
 
 app.get('/api/devices/:ip/stats', (req, res) => {
   const ip = req.params.ip;
-  const raw = db.prepare('SELECT COUNT(*) as c, SUM(in_octets + out_octets) as bytes FROM traffic_raw WHERE ip = ?').get(ip) || { c: 0, bytes: 0 };
-  const rolled = db.prepare('SELECT COUNT(*) as c FROM traffic_1m WHERE ip = ?').get(ip) || { c: 0 };
-  const dbSize = db.prepare("SELECT page_count * page_size as size FROM pragma_page_count(), pragma_page_size()").get();
+  const since = Date.now() - 2 * 3600 * 1000;
+  const indexes = getSelections(ip).map(String);
+  const countRaw = db.prepare('SELECT COUNT(*) AS c FROM traffic_raw WHERE ip = ? AND if_index = ? AND t >= ?');
+  const count1m = db.prepare('SELECT COUNT(*) AS c FROM traffic_1m WHERE ip = ? AND if_index = ? AND bucket >= ?');
+  let rawSamples = 0;
+  let rolledSamples = 0;
+  for (const index of indexes) {
+    rawSamples += countRaw.get(ip, index, since)?.c || 0;
+    rolledSamples += count1m.get(ip, index, since)?.c || 0;
+  }
+  const dbSize = db.prepare('SELECT page_count * page_size AS size FROM pragma_page_count(), pragma_page_size()').get();
   res.json({
     ip,
-    rawSamples: raw.c || 0,
-    rawApproxBytes: raw.bytes || 0,
-    rolledSamples: rolled.c || 0,
+    rawSamples,
+    rawApproxBytes: 0,
+    rolledSamples,
     dbSizeBytes: dbSize?.size || 0,
   });
 });
@@ -1446,6 +1518,53 @@ function rememberInterfaces(ip, interfaces) {
     }
   });
   tx(interfaces);
+  refreshStackPorts(ip);
+}
+
+function loadStack(ip) {
+  try {
+    const row = db.prepare('SELECT doc, at FROM device_stack WHERE ip = ?').get(ip);
+    if (!row) return null;
+    const doc = JSON.parse(row.doc);
+    return doc && Array.isArray(doc.members) ? { ...doc, at: row.at } : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveStackDoc(ip, stack) {
+  if (!stack || !Array.isArray(stack.members) || stack.members.length < 2) {
+    db.prepare('DELETE FROM device_stack WHERE ip = ?').run(ip);
+    return null;
+  }
+  db.prepare('INSERT OR REPLACE INTO device_stack (ip, doc, at) VALUES (?, ?, ?)').run(ip, JSON.stringify(stack), Date.now());
+  return stack;
+}
+
+function refreshStackPorts(ip) {
+  const stack = loadStack(ip);
+  if (!stack) return;
+  let ifaces = [];
+  try {
+    ifaces = db.prepare('SELECT if_index AS "index", name, oper_status AS operStatus FROM interfaces WHERE ip = ?').all(ip);
+  } catch {
+    ifaces = [];
+  }
+  saveStackDoc(ip, applyInterfaceMap(stack, ifaces));
+}
+
+function rememberStack(ip, table, cisco) {
+  let stack = buildStack(table);
+  if (!stack) return saveStackDoc(ip, null);
+  let ifaces = [];
+  try {
+    ifaces = db.prepare('SELECT if_index AS "index", name, oper_status AS operStatus FROM interfaces WHERE ip = ?').all(ip);
+  } catch {
+    ifaces = [];
+  }
+  stack = applyInterfaceMap(stack, ifaces);
+  if (cisco?.table) stack = applyCiscoStack(stack, cisco.table, cisco.ringValue);
+  return saveStackDoc(ip, stack);
 }
 
 function refreshDeviceSnapshot() {
@@ -1521,6 +1640,113 @@ async function refreshIcmp() {
   });
 }
 
+const DOT3_FCS = '1.3.6.1.2.1.10.7.2.1.3';
+const IF_ERROR_OIDS = [13, 14, 15, 19, 20];
+
+function assignErrorCounter(iface, oid, vb) {
+  try {
+    if (typeof snmp.isVarbindError === 'function' && snmp.isVarbindError(vb)) return;
+  } catch {
+    return;
+  }
+  const value = Number(vb?.value);
+  if (!Number.isFinite(value)) return;
+  const text = String(oid || '');
+  if (text.startsWith(`${DOT3_FCS}.`)) {
+    iface.crc = value;
+    return;
+  }
+  const parts = text.split('.');
+  const col = parts[parts.length - 2];
+  if (col === '13') iface.inDiscards = value;
+  else if (col === '14') iface.inErrors = value;
+  else if (col === '15') iface.inUnknown = value;
+  else if (col === '19') iface.outDiscards = value;
+  else if (col === '20') iface.outErrors = value;
+}
+
+function readPolledInterfaces(session, indexes) {
+  return new Promise((resolve) => {
+    const list = [];
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { session.close(); } catch { /* already closed */ }
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ ok: list.length > 0, list }), 10000);
+    const sampleErrors = () => {
+      if (settled) return;
+      const wanted = list.slice(0, 24);
+      const oids = [];
+      for (const iface of wanted) {
+        for (const col of IF_ERROR_OIDS) oids.push(`1.3.6.1.2.1.2.2.1.${col}.${iface.index}`);
+        oids.push(`${DOT3_FCS}.${iface.index}`);
+      }
+      if (!oids.length) return finish({ ok: true, list });
+      const byIndex = new Map(list.map((iface) => [iface.index, iface]));
+      const deadline = Date.now() + 800;
+      let offset = 0;
+      const step = () => {
+        if (settled) return;
+        if (offset >= oids.length || Date.now() >= deadline) return finish({ ok: true, list });
+        const batch = oids.slice(offset, offset + 24);
+        offset += batch.length;
+        const stepTimer = setTimeout(() => finish({ ok: true, list }), Math.max(50, deadline - Date.now()));
+        try {
+          session.get(batch, (err, varbinds) => {
+            clearTimeout(stepTimer);
+            if (settled) return;
+            if (!err && Array.isArray(varbinds)) {
+              varbinds.forEach((vb, index) => {
+                const text = String(batch[index] || '');
+                const parts = text.split('.');
+                const iface = byIndex.get(parts[parts.length - 1]);
+                if (iface) assignErrorCounter(iface, text, vb);
+              });
+            }
+            step();
+          });
+        } catch {
+          clearTimeout(stepTimer);
+          finish({ ok: true, list });
+        }
+      };
+      step();
+    };
+    try {
+      const wanted = new Set((indexes || []).map(String));
+      session.tableColumns('1.3.6.1.2.1.2.2', [2, 5, 7, 8, 10, 16], 20, (error, table) => {
+        if (settled) return;
+        if (error || !table) return finish({ ok: false, list: [] });
+        Object.entries(table).forEach(([idx, row]) => {
+          if (!wanted.has(String(idx))) return;
+          list.push({
+            index: String(idx),
+            name: snmpText(row[2]),
+            speed: Number(row[5] || 0),
+            adminStatus: Number(row[7] || 0),
+            operStatus: Number(row[8] || 0),
+            inOctets: Number(row[10] || 0),
+            outOctets: Number(row[16] || 0),
+            inDiscards: 0,
+            inErrors: 0,
+            inUnknown: 0,
+            outDiscards: 0,
+            outErrors: 0,
+            crc: 0,
+          });
+        });
+        sampleErrors();
+      });
+    } catch {
+      finish({ ok: false, list: [] });
+    }
+  });
+}
+
 // Background poller for selected interfaces. Uses the credential that discovered each device.
 let polling = false;
 setInterval(async () => {
@@ -1538,31 +1764,13 @@ setInterval(async () => {
     try {
       const cred = credForIp(ip);
       const session = openSession(ip, cred, { timeout: 2500, retries: 0 });
-      const read = await new Promise((resolve) => {
-        const list = [];
-        const t = setTimeout(() => { try { session.close(); } catch {} resolve({ ok: false, list }); }, 6000);
-        session.tableColumns('1.3.6.1.2.1.2.2', [2, 5, 7, 8, 10, 16], 20, (error, table) => {
-          clearTimeout(t);
-          try { session.close(); } catch {}
-          if (error || !table) return resolve({ ok: false, list: [] });
-          Object.entries(table).forEach(([idx, r]) => {
-            if (!indexes.includes(String(idx))) return;
-            list.push({
-              index: String(idx),
-              name: snmpText(r[2]),
-              speed: Number(r[5] || 0),
-              adminStatus: Number(r[7] || 0),
-              operStatus: Number(r[8] || 0),
-              inOctets: Number(r[10] || 0),
-              outOctets: Number(r[16] || 0),
-            });
-          });
-          resolve({ ok: true, list });
-        });
-      });
+      const read = await readPolledInterfaces(session, indexes.map(String));
       if (read.ok) {
         rememberInterfaces(ip, read.list);
-        if (read.list.length) recordTraffic(ip, read.list);
+        if (read.list.length) {
+          recordTraffic(ip, read.list);
+          recordCounters(db, ip, read.list);
+        }
       }
     } catch (e) {
       console.error('Poller error for', ip, safeError(e));
@@ -1652,6 +1860,8 @@ app.get('/api/devices/:ip', async (req, res) => {
         router,
         configEnabled: !!discoveryConfig.serviceAccount?.enabled,
         serials: catalog.serialsFor(ip).map((row) => row.serial).filter(Boolean).join(', '),
+        stackCount: loadStack(ip)?.members?.length || 0,
+        stackRing: loadStack(ip)?.ring || '',
         ...sys,
         interfaces,
       });
@@ -1937,9 +2147,12 @@ app.post('/api/settings/service-account', (req, res) => {
   const deviceType = normalizeDeviceType(body.deviceType) || normalizeDeviceType(current.deviceType) || 'cisco_ios';
   let passwordEnc = current.passwordEnc || '';
   let enableEnc = current.enableEnc || '';
+  let jumpPasswordEnc = current.jumpPasswordEnc || '';
   if (typeof body.password === 'string' && body.password !== '') passwordEnc = encryptSecret(secretKey, body.password);
   if (body.clearEnable) enableEnc = '';
   else if (typeof body.enable === 'string' && body.enable !== '') enableEnc = encryptSecret(secretKey, body.enable);
+  if (body.clearJumpPassword) jumpPasswordEnc = '';
+  else if (typeof body.jumpPassword === 'string' && body.jumpPassword !== '') jumpPasswordEnc = encryptSecret(secretKey, body.jumpPassword);
   if (body.schedule && typeof body.schedule === 'object') {
     const cronExpr = String(body.schedule.cron || '').trim();
     if (!cron.validate(cronExpr)) return res.status(400).json({ error: 'Backup schedule is not a valid cron expression' });
@@ -1956,6 +2169,9 @@ app.post('/api/settings/service-account', (req, res) => {
     deviceType,
     passwordEnc,
     enableEnc,
+    jumpHost: body.jumpHost,
+    jumpUser: body.jumpUser,
+    jumpPasswordEnc,
   }, deviceType);
   saveConfig();
   startBackupScheduler();
@@ -2130,6 +2346,7 @@ app.get('/api/devices/:ip/inventory', async (req, res) => {
   try {
     const body = await walkDevice(req.params.ip, 20000, async (session) => {
       const result = await readTableColumns(session, ENTITY_TABLE, ENTITY_COLUMNS, 8000, 300);
+      if (result.ok) rememberStack(req.params.ip, result.table);
       return {
         ok: result.ok,
         rows: result.ok ? parseInventory(result.table) : [],
@@ -2185,9 +2402,11 @@ async function storeBackup(ip) {
   try {
     let password = '';
     let enable = '';
+    let jumpPassword = '';
     try {
       password = decryptSecret(secretKey, account.passwordEnc);
       enable = account.enableEnc ? decryptSecret(secretKey, account.enableEnc) : '';
+      jumpPassword = account.jumpPasswordEnc ? decryptSecret(secretKey, account.jumpPasswordEnc) : '';
     } catch {
       return { status: 500, ok: false, error: 'The stored service account password could not be read', body: '', savedAt: null, deviceType: '' };
     }
@@ -2203,7 +2422,16 @@ async function storeBackup(ip) {
         enabled: true,
       };
     }
-    const result = await runBackup({ host: ip, username: account.username, password, enable, deviceType });
+    const result = await runBackup({
+      host: ip,
+      username: account.username,
+      password,
+      enable,
+      deviceType,
+      jumpHost: account.jumpHost || '',
+      jumpUser: account.jumpUser || '',
+      jumpPassword,
+    });
     const savedAt = Date.now();
     const previous = db.prepare('SELECT body FROM device_config WHERE ip = ?').get(ip);
     const body = result.ok ? result.config : (previous?.body || '');
@@ -2365,7 +2593,8 @@ app.get('/api/devices/:ip/serials', async (req, res) => {
   if (fresh) return res.json({ serials: cached, cached: true });
   try {
     const body = await walkDevice(ip, 12000, async (session) => {
-      const result = await readTableColumns(session, ENTITY_TABLE, [5, 7, 11, 13], 6000, 80);
+      const result = await readTableColumns(session, ENTITY_TABLE, ENTITY_COLUMNS, 6000, 200);
+      if (result.ok) rememberStack(ip, result.table);
       return { ok: result.ok, rows: result.ok ? parseInventory(result.table) : [] };
     }, manualSnmp);
     if (body.ok) catalog.saveSerials(ip, chassisFirst(body.rows));
@@ -2388,7 +2617,7 @@ app.get('/api/devices/:ip/errors', async (req, res) => {
   let error = '';
   try {
     const body = await walkDevice(ip, 8000, async (session) => {
-      const result = await readTableColumns(session, IF_TABLE, [2, 13, 14, 19, 20], 4000, 512);
+      const result = await readTableColumns(session, IF_TABLE, [2, 13, 14, 15, 19, 20], 4000, 512);
       return { ok: result.ok, rows: result.ok ? interfaceErrorRows(result.table) : [] };
     }, manualSnmp);
     interfaces = body.rows;
@@ -2396,7 +2625,143 @@ app.get('/api/devices/:ip/errors', async (req, res) => {
   } catch (err) {
     error = safeError(err);
   }
+  try {
+    const recentCrc = db.prepare(`
+      SELECT if_index, crc FROM counter_raw WHERE ip = ? AND t > ? AND crc > 0 ORDER BY t DESC
+    `).all(ip, Date.now() - 10 * 60 * 1000);
+    const names = new Map();
+    try {
+      for (const row of db.prepare('SELECT if_index, name FROM interfaces WHERE ip = ?').all(ip)) names.set(String(row.if_index), row.name);
+    } catch { /* no interface snapshot yet */ }
+    const byIndex = new Map(interfaces.map((row) => [String(row.index), row]));
+    const seen = new Set();
+    for (const row of recentCrc) {
+      const index = String(row.if_index);
+      if (seen.has(index)) continue;
+      seen.add(index);
+      const existing = byIndex.get(index);
+      if (existing) existing.crc = Number(row.crc || 0);
+      else interfaces.push({
+        index,
+        name: names.get(index) || `if ${index}`,
+        inDiscards: 0,
+        inErrors: 0,
+        inUnknown: 0,
+        outDiscards: 0,
+        outErrors: 0,
+        crc: Number(row.crc || 0),
+      });
+    }
+  } catch { /* counter history is optional on this snapshot */ }
   res.json({ interfaces, syslog, ...grouped, error });
+});
+
+app.get('/api/devices/:ip/counters', (req, res) => {
+  const ip = req.params.ip;
+  const from = Number(req.query.from) || Date.now() - 24 * 3600 * 1000;
+  const to = Number(req.query.to) || Date.now();
+  let indexes = String(req.query.if || '').split(',').filter(Boolean);
+  if (!indexes.length) {
+    const use1m = to - from > 2 * 3600 * 1000;
+    const table = use1m ? 'counter_1m' : 'counter_raw';
+    const column = use1m ? 'bucket' : 't';
+    indexes = db.prepare(`
+      SELECT DISTINCT if_index FROM ${table} WHERE ip = ? AND ${column} BETWEEN ? AND ? LIMIT 24
+    `).all(ip, from, to).map((row) => row.if_index);
+  }
+  res.json(counterHistory(db, ip, indexes, from, to));
+});
+
+const CISCO_STACK_TABLE = '1.3.6.1.4.1.9.9.500.1.2.1';
+const CISCO_RING_OID = '1.3.6.1.4.1.9.9.500.1.1.3.0';
+
+app.get('/api/devices/:ip/stack', async (req, res) => {
+  const ip = req.params.ip;
+  if (req.query.refresh === '1') {
+    try {
+      await walkDevice(ip, 14000, async (session) => {
+        const result = await readTableColumns(session, ENTITY_TABLE, ENTITY_COLUMNS, 5000, 300);
+        if (!result.ok) return;
+        const cisco = await readTableColumns(session, CISCO_STACK_TABLE, [1, 3, 4, 6], 2500, 16);
+        let ringValue = null;
+        if (cisco.ok) {
+          const ring = await sessionGet(session, [CISCO_RING_OID], 1500);
+          ringValue = varbindNumber(ring?.[0]);
+        }
+        rememberStack(ip, result.table, cisco.ok ? { table: cisco.table, ringValue } : null);
+      }, manualSnmp);
+    } catch (err) {
+      return res.json({ stack: loadStack(ip), error: safeError(err) });
+    }
+  }
+  res.json({ stack: loadStack(ip), error: '' });
+});
+
+function netboxRoleName(device) {
+  const role = device?.role;
+  if (!role) return '';
+  if (typeof role === 'string') return role;
+  return role.display || role.name || '';
+}
+
+async function lookupNetboxIntent(base, token, ip, sysName) {
+  const addresses = await netboxList(base, token, `/api/ipam/ip-addresses/?q=${encodeURIComponent(ip)}&limit=20`);
+  let deviceId = '';
+  for (const row of addresses.rows || []) {
+    const address = String(row.address || '').split('/')[0];
+    if (address !== ip) continue;
+    const assigned = row.assigned_object || {};
+    const id = assigned.device?.id || '';
+    if (id) {
+      deviceId = String(id);
+      break;
+    }
+  }
+  if (!deviceId && sysName) {
+    const found = await netboxList(base, token, `/api/dcim/devices/?name=${encodeURIComponent(sysName)}&limit=5`);
+    const exact = (found.rows || []).find((row) => String(row.name || '').toLowerCase() === String(sysName).toLowerCase());
+    if (exact?.id) deviceId = String(exact.id);
+  }
+  if (!deviceId) return null;
+  const device = await netboxJson(`${base}/api/dcim/devices/${encodeURIComponent(deviceId)}/`, token);
+  return {
+    name: device.name || device.display || '',
+    role: netboxRoleName(device),
+    site: device.site?.display || device.site?.name || '',
+    status: device.status?.label || device.status?.value || '',
+    deviceType: device.device_type?.display || device.device_type?.model || '',
+    serial: device.serial || '',
+  };
+}
+
+app.get('/api/devices/:ip/intent', async (req, res) => {
+  const ip = req.params.ip;
+  const base = String(discoveryConfig.netbox?.url || '').replace(/\/$/, '');
+  const token = discoveryConfig.netbox?.token || '';
+  const known = deviceRecord(ip);
+  const serials = catalog.serialsFor(ip).map((row) => row.serial).filter(Boolean);
+  const reality = {
+    name: known?.sysName || '',
+    location: known?.sysLocation || '',
+    os: known?.sysDescr || '',
+    serial: serials[0] || '',
+  };
+  if (!base || !token) {
+    return res.json({ configured: false, note: 'NetBox is not configured', role: '', intent: null, reality, diffs: [] });
+  }
+  try {
+    const intent = await lookupNetboxIntent(base, token, ip, reality.name);
+    res.json({
+      configured: true,
+      note: intent ? '' : 'NetBox has no device for this address or name',
+      role: intent?.role || '',
+      intent,
+      reality,
+      diffs: intent ? intentDiffs(intent, reality) : [],
+    });
+  } catch (err) {
+    res.json({ configured: true, note: safeError(err), role: '', intent: null, reality, diffs: [] });
+  }
 });
 
 function columnText(row, column) {
@@ -2715,8 +3080,11 @@ async function sampleCatalogDevice(ip) {
   if (!needSerial && !needVlan) return;
   await walkDevice(ip, 14000, async (session) => {
     if (needSerial) {
-      const result = await readTableColumns(session, ENTITY_TABLE, [5, 7, 11, 13], 6000, 80);
-      if (result.ok) catalog.saveSerials(ip, chassisFirst(parseInventory(result.table)));
+      const result = await readTableColumns(session, ENTITY_TABLE, ENTITY_COLUMNS, 6000, 200);
+      if (result.ok) {
+        catalog.saveSerials(ip, chassisFirst(parseInventory(result.table)));
+        rememberStack(ip, result.table);
+      }
     }
     if (needVlan) {
       const body = await readVlans(session);

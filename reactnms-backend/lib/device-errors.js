@@ -16,10 +16,12 @@ export function interfaceErrorRows(table) {
       name: String(cell(row, 2) || `if ${index}`),
       inDiscards: counter(cell(row, 13)),
       inErrors: counter(cell(row, 14)),
+      inUnknown: counter(cell(row, 15)),
       outDiscards: counter(cell(row, 19)),
       outErrors: counter(cell(row, 20)),
+      crc: 0,
     };
-    if (item.inDiscards || item.inErrors || item.outDiscards || item.outErrors) rows.push(item);
+    if (item.inDiscards || item.inErrors || item.inUnknown || item.outDiscards || item.outErrors) rows.push(item);
   }
   return rows;
 }

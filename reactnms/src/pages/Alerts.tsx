@@ -12,19 +12,16 @@ import {
   deleteAlertOperation,
   deleteAlertRule,
   deleteAlertTransport,
-  deleteDeviceGroup,
   fetchActiveAlerts,
   fetchAlertLocations,
   fetchAlertOperations,
   fetchAlertRules,
   fetchAlertTemplates,
   fetchAlertTransports,
-  fetchDeviceGroups,
   fetchDiscoveryResults,
   patchAlertRule,
   saveAlertOperation,
   saveAlertTransport,
-  saveDeviceGroup,
   testAlertRule,
   type ActiveAlert,
   type AlertOperation,
@@ -32,7 +29,6 @@ import {
   type AlertTemplate,
   type AlertTestResult,
   type AlertTransport,
-  type DeviceGroup,
   type DiscoveredDevice,
 } from '@/lib/api';
 import { formatWhen, interfaceLabel } from '@/lib/format';
@@ -78,7 +74,6 @@ export default function Alerts() {
   const [draft, setDraft] = useState<AlertRule>(blankRule);
   const [devices, setDevices] = useState<DiscoveredDevice[]>([]);
   const [locations, setLocations] = useState<string[]>([]);
-  const [groups, setGroups] = useState<DeviceGroup[]>([]);
   const [operations, setOperations] = useState<AlertOperation[]>([]);
   const [transports, setTransports] = useState<AlertTransport[]>([]);
   const [templates, setTemplates] = useState<AlertTemplate[]>([]);
@@ -89,17 +84,14 @@ export default function Alerts() {
   const [testRuleId, setTestRuleId] = useState(NONE);
   const [testDevice, setTestDevice] = useState(NONE);
   const [testResult, setTestResult] = useState<AlertTestResult | null>(null);
-  const [groupName, setGroupName] = useState('');
-  const [groupMembers, setGroupMembers] = useState<string[]>([]);
   const [operation, setOperation] = useState<AlertOperation>({ id: '', name: '', delaySec: 0, repeatSec: 300, steps: [{ afterSec: 0, transportIds: [] }] });
   const [transport, setTransport] = useState<AlertTransport>({ id: '', name: '', type: 'webhook', target: '' });
 
   async function reload() {
-    const [nextRules, nextDevices, nextLocations, nextGroups, nextOperations, nextTransports, nextTemplates, nextActive] = await Promise.all([
+    const [nextRules, nextDevices, nextLocations, nextOperations, nextTransports, nextTemplates, nextActive] = await Promise.all([
       fetchAlertRules(),
       fetchDiscoveryResults(),
       fetchAlertLocations(),
-      fetchDeviceGroups(),
       fetchAlertOperations(),
       fetchAlertTransports(),
       fetchAlertTemplates(),
@@ -108,7 +100,6 @@ export default function Alerts() {
     setRules(nextRules);
     setDevices(nextDevices.results || []);
     setLocations(nextLocations);
-    setGroups(nextGroups);
     setOperations(nextOperations);
     setTransports(nextTransports);
     setTemplates(nextTemplates);
@@ -134,7 +125,8 @@ export default function Alerts() {
   async function saveRule() {
     setStatus('Saving…');
     try {
-      const saved = draft.id ? await patchAlertRule(draft.id, draft) : await createAlertRule(draft);
+      const next = { ...draft, scope: { ...draft.scope, groups: [] } };
+      const saved = next.id ? await patchAlertRule(next.id, next) : await createAlertRule(next);
       setDraft(saved);
       await reload();
       setStatus('Rule saved');
@@ -299,10 +291,9 @@ export default function Alerts() {
               )}
               <div className="flex flex-wrap gap-3">
                 <MultiSelect label="Devices" values={draft.scope.devices} options={deviceOptions} onChange={(devices) => setDraft({ ...draft, scope: { ...draft.scope, devices } })} />
-                <MultiSelect label="Device groups" values={draft.scope.groups} options={groups.map((group) => ({ value: group.id, label: group.name }))} onChange={(groups) => setDraft({ ...draft, scope: { ...draft.scope, groups } })} />
                 <MultiSelect label="Locations" values={draft.scope.locations} options={locations.map((location) => ({ value: location, label: location }))} onChange={(locations) => setDraft({ ...draft, scope: { ...draft.scope, locations } })} />
               </div>
-              <p className="text-sm text-muted">An empty scope matches every device. Otherwise a device matches when it is in any selected device, group, or location. Exclude selected inverts that mapping. A backtick value such as `interfaces.name` compares two columns.</p>
+              <p className="text-sm text-muted">An empty scope matches every device. Otherwise a device matches when it is in any selected device or location. Exclude selected inverts that mapping. A backtick value such as `interfaces.name` compares two columns. A stack alert can include {`{{member_id}}`}, {`{{member_role}}`}, {`{{member_serial}}`}, and {`{{member_model}}`} in the rule name.</p>
               <div className="flex flex-wrap gap-2">
                 <Button tone="solid" onClick={saveRule}>Save rule</Button>
                 <Button
@@ -319,35 +310,6 @@ export default function Alerts() {
                 </Button>
               </div>
               {sqlOpen && testResult && tab === 'rules' ? <SqlResult result={testResult} /> : null}
-            </div>
-          </Panel>
-
-          <Panel title="Device groups">
-            <div className="flex flex-col gap-3 px-4 py-4">
-              <div className="flex flex-wrap gap-2">
-                <Input aria-label="Group name" placeholder="Group name" value={groupName} onChange={(event) => setGroupName(event.target.value)} className="max-w-xs" />
-                <Button
-                  tone="line"
-                  onClick={() => {
-                    saveDeviceGroup({ id: '', name: groupName || 'Group', members: groupMembers }).then(() => {
-                      setGroupName('');
-                      setGroupMembers([]);
-                      return reload();
-                    }).catch((err: unknown) => setStatus(err instanceof Error ? err.message : 'Could not save the group'));
-                  }}
-                >
-                  Add group
-                </Button>
-              </div>
-              <MultiSelect label="Members" values={groupMembers} options={deviceOptions} onChange={setGroupMembers} />
-              <ul>
-                {groups.map((group) => (
-                  <li key={group.id} className="flex items-center justify-between gap-3 border-b border-line py-2 text-sm last:border-b-0">
-                    <span>{group.name} <span className="text-muted">({group.members.length})</span></span>
-                    <button type="button" className="min-h-11 text-down" onClick={() => deleteDeviceGroup(group.id).then(reload)}>Remove</button>
-                  </li>
-                ))}
-              </ul>
             </div>
           </Panel>
 

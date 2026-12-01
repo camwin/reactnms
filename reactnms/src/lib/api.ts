@@ -64,6 +64,8 @@ export type DiscoveredDevice = {
   method?: string;
   credentialName?: string;
   addresses?: string[];
+  stackCount?: number;
+  stackRing?: string;
 };
 
 export type DiscoveryLogLine = {
@@ -151,6 +153,9 @@ export type ServiceAccount = {
   deviceType: string;
   passwordSet: boolean;
   enableSet: boolean;
+  jumpHost?: string;
+  jumpUser?: string;
+  jumpPasswordSet?: boolean;
   deviceTypes?: DeviceTypeChoice[];
 };
 
@@ -212,6 +217,7 @@ export type DiscoveryConfig = {
   backupSchedule?: BackupSchedule;
   syslog?: SyslogConfig;
   auth?: AuthPublic;
+  branding?: Branding;
   ignoredRemoved?: number;
   lastRun: string | null;
   results?: DiscoveredDevice[];
@@ -386,8 +392,20 @@ export type InterfaceErrorRow = {
   name: string;
   inDiscards: number;
   inErrors: number;
+  inUnknown?: number;
   outDiscards: number;
   outErrors: number;
+  crc?: number;
+};
+
+export type CounterPoint = {
+  t: number;
+  inDiscards: number;
+  outDiscards: number;
+  inErrors: number;
+  outErrors: number;
+  inUnknown: number;
+  crc: number;
 };
 
 export type DeviceErrors = {
@@ -442,7 +460,51 @@ export type DevicePoll = {
   router?: boolean;
   configEnabled?: boolean;
   serials?: string;
+  stackCount?: number;
+  stackRing?: string;
 };
+
+export type StackMember = {
+  memberId: number;
+  role: string;
+  operStatus: string;
+  model: string;
+  serialNumber: string;
+  priority: number | null;
+  entPhysicalIndex: string;
+};
+
+export type StackPort = {
+  index: string;
+  name: string;
+  operStatus: number;
+  memberId: number | null;
+  stackLink: boolean;
+};
+
+export type StackSensor = { kind: string; name: string; memberId: number | null; entPhysicalIndex?: string };
+
+export type DeviceStack = {
+  count: number;
+  ring: string;
+  members: StackMember[];
+  links: StackPort[];
+  ports: StackPort[];
+  sensors: StackSensor[];
+  at?: number;
+  source?: string;
+};
+
+export type DeviceIntent = {
+  configured: boolean;
+  note: string;
+  role: string;
+  intent: { name: string; role: string; site: string; status: string; deviceType: string; serial: string } | null;
+  reality: { name: string; location: string; os: string; serial: string };
+  diffs: string[];
+};
+
+export type Branding = { networkName: string; favicon: string };
 
 export type TrafficPoint = { t: number; in: number; out: number };
 
@@ -454,7 +516,16 @@ export type DeviceStats = {
   dbSizeBytes: number;
 };
 
-export type TrafficRange = '1h' | '6h' | '24h';
+export type TrafficRange = '1h' | '6h' | '24h' | '7d' | '30d';
+
+export function trafficWindow(range: TrafficRange, now = Date.now()) {
+  const span = range === '1h' ? 3_600_000
+    : range === '6h' ? 6 * 3_600_000
+    : range === '24h' ? 24 * 3_600_000
+    : range === '7d' ? 7 * 24 * 3_600_000
+    : 30 * 24 * 3_600_000;
+  return { from: now - span, to: now };
+}
 
 export function fetchHealth() {
   return request<{ ok: boolean; discovery: boolean }>('/api/health');
@@ -639,6 +710,10 @@ export function saveServiceAccount(body: {
   password?: string;
   enable?: string;
   clearEnable?: boolean;
+  jumpHost?: string;
+  jumpUser?: string;
+  jumpPassword?: string;
+  clearJumpPassword?: boolean;
   schedule?: { enabled: boolean; cron: string };
 }) {
   return request<ServiceAccount & { backupSchedule?: BackupSchedule }>('/api/settings/service-account', jsonInit('POST', body));
@@ -750,14 +825,37 @@ export function backupDeviceConfig(ip: string) {
   return request<DeviceConfigBackup>(`/api/devices/${encodeURIComponent(ip)}/config/backup`, jsonInit('POST', {}));
 }
 
-export function fetchTraffic(ip: string, indexes: string[], range: TrafficRange) {
-  const now = Date.now();
-  const from = range === '1h' ? now - 3_600_000 : range === '6h' ? now - 6 * 3_600_000 : now - 24 * 3_600_000;
+export function fetchTraffic(ip: string, indexes: string[], range: TrafficRange, window?: { from: number; to: number }) {
+  const chosen = window && window.to > window.from ? window : trafficWindow(range);
+  const span = chosen.to - chosen.from;
   const params = new URLSearchParams({
     if: indexes.join(','),
-    from: String(from),
-    to: String(now),
-    res: range === '1h' ? 'raw' : '1m',
+    from: String(chosen.from),
+    to: String(chosen.to),
+    res: span <= 2 * 3_600_000 ? 'raw' : '1m',
   });
   return request<Record<string, TrafficPoint[]>>(`/api/devices/${encodeURIComponent(ip)}/traffic?${params}`);
+}
+
+export function fetchCounters(ip: string, from: number, to: number, indexes: string[] = []) {
+  const params = new URLSearchParams({ from: String(from), to: String(to) });
+  if (indexes.length) params.set('if', indexes.join(','));
+  return request<Record<string, CounterPoint[]>>(`/api/devices/${encodeURIComponent(ip)}/counters?${params}`);
+}
+
+export function fetchDeviceStack(ip: string, refresh = false) {
+  const query = refresh ? '?refresh=1' : '';
+  return request<{ stack: DeviceStack | null; error: string }>(`/api/devices/${encodeURIComponent(ip)}/stack${query}`);
+}
+
+export function fetchDeviceIntent(ip: string) {
+  return request<DeviceIntent>(`/api/devices/${encodeURIComponent(ip)}/intent`);
+}
+
+export function fetchBranding() {
+  return request<Branding>('/api/branding');
+}
+
+export function saveBranding(body: Branding) {
+  return request<Branding>('/api/settings/branding', jsonInit('POST', body));
 }

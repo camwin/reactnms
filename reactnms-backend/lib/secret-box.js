@@ -10,6 +10,9 @@ export const DEFAULT_SERVICE_ACCOUNT = {
   deviceType: 'cisco_ios',
   passwordEnc: '',
   enableEnc: '',
+  jumpHost: '',
+  jumpUser: '',
+  jumpPasswordEnc: '',
 };
 
 // Netmiko has to log in later, so the password is encrypted at rest rather than hashed.
@@ -59,6 +62,9 @@ export function normalizeServiceAccount(raw, deviceType) {
     deviceType: deviceType || src.deviceType || 'cisco_ios',
     passwordEnc: String(src.passwordEnc || ''),
     enableEnc: String(src.enableEnc || ''),
+    jumpHost: String(src.jumpHost || '').trim().slice(0, 253),
+    jumpUser: String(src.jumpUser || '').trim().slice(0, 64),
+    jumpPasswordEnc: String(src.jumpPasswordEnc || ''),
   };
 }
 
@@ -70,5 +76,8 @@ export function publicServiceAccount(account) {
     deviceType: src.deviceType || 'cisco_ios',
     passwordSet: !!src.passwordEnc,
     enableSet: !!src.enableEnc,
+    jumpHost: src.jumpHost || '',
+    jumpUser: src.jumpUser || '',
+    jumpPasswordSet: !!src.jumpPasswordEnc,
   };
 }

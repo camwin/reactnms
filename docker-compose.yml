@@ -4,6 +4,7 @@ services:
     container_name: reactnms-backend
     ports:
       - "3001:3001"
+      - "5514:5514/udp"
     environment:
       - PORT=3001
       - DATA_DIR=/app/data

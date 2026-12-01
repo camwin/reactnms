@@ -1,4 +1,5 @@
 import { assertReadOnly, compileRule, ENTITIES, TEMPLATES } from './alert-sql.js';
+import { alertMemberNote, applyStackTokens } from './stacks.js';
 
 const SEVERITIES = new Set(['ok', 'warning', 'critical']);
 const TRANSPORTS = new Set(['email', 'webhook', 'slack']);
@@ -474,7 +475,6 @@ export function createAlertStore(db, options = {}) {
   async function evaluate(now = Date.now()) {
     const rules = listRules().filter((rule) => rule.enabled !== false);
     const enabled = new Set(rules.map((rule) => rule.id));
-    const groups = listGroups();
     const operations = new Map(listOperations().map((item) => [item.id, item]));
     const transports = new Map(listTransports().map((item) => [item.id, item]));
     const activeRows = db.prepare('SELECT * FROM active_alerts').all();
@@ -483,7 +483,7 @@ export function createAlertStore(db, options = {}) {
     const ran = new Set();
 
     for (const rule of rules) {
-      const compiled = compileRule(applyGroups(rule, groups));
+      const compiled = compileRule({ ...rule, scope: { ...(rule.scope || {}), groups: [], groupMembers: [] } });
       if (compiled.error) continue;
       let rows = [];
       try {
@@ -506,7 +506,16 @@ export function createAlertStore(db, options = {}) {
         const ifName = row.if_name || '';
         const ifAlias = row.if_alias || '';
         const label = interfaceTitle(ifName, ifAlias);
-        const message = `${rule.name}: ${hostname}${label ? ` ${label}` : ''}`;
+        let stack = null;
+        try {
+          const stored = db.prepare('SELECT doc FROM device_stack WHERE ip = ?').get(deviceIp);
+          stack = stored?.doc ? JSON.parse(stored.doc) : null;
+        } catch { stack = null; }
+        const message = applyStackTokens(
+          `${rule.name}: ${hostname}${label ? ` ${label}` : ''}${alertMemberNote(stack, ifName)}`,
+          stack,
+          ifName,
+        );
         let alert = active.get(id);
         let reopened = false;
         if (!alert) {
@@ -598,7 +607,8 @@ export function createAlertStore(db, options = {}) {
   }
 
   function test(ruleInput, device) {
-    const prepared = applyGroups(normalizeRule(ruleInput), listGroups());
+    const normalized = normalizeRule(ruleInput);
+    const prepared = { ...normalized, scope: { ...(normalized.scope || {}), groups: [], groupMembers: [] } };
     const compiled = compileRule(prepared, { device: device || undefined });
     if (compiled.error) {
       return { status: 400, body: { error: compiled.error, sql: compiled.sql || '', params: compiled.params || [], rows: [], match: false, count: 0 } };

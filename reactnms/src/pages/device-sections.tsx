@@ -3,13 +3,16 @@ import { FilterChip, Panel } from '@/components/nms/bits';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
+import { CounterChart } from '@/components/counter-chart';
 import { OpticChart } from '@/components/optic-chart';
+import { Select } from '@/components/ui/select';
 import {
   acknowledgeAlert,
   backupDeviceConfig,
   fetchActiveAlerts,
   fetchAlertLog,
   fetchDeviceConfig,
+  fetchCounters,
   fetchDeviceErrors,
   fetchDeviceInventory,
   fetchDeviceLogs,
@@ -20,6 +23,7 @@ import {
   type ActiveAlert,
   type AlertLogLine,
   type DeviceConfigBackup,
+  type CounterPoint,
   type DeviceErrors,
   type DeviceEvent,
   type DeviceLogs,
@@ -430,9 +434,24 @@ function EventList({ rows }: { rows: DeviceEvent[] }) {
   );
 }
 
+const ERROR_RANGES = [
+  { value: '1h', label: 'Last hour' },
+  { value: '24h', label: 'Last 24 hours' },
+  { value: '7d', label: 'Last 7 days' },
+  { value: '30d', label: 'Last 30 days' },
+];
+
+function errorSpan(range: string) {
+  const now = Date.now();
+  const span = range === '1h' ? 3_600_000 : range === '7d' ? 7 * 24 * 3_600_000 : range === '30d' ? 30 * 24 * 3_600_000 : 24 * 3_600_000;
+  return { from: now - span, to: now };
+}
+
 export function ErrorsSection({ ip }: { ip: string }) {
   const [body, setBody] = useState<DeviceErrors | null>(null);
   const [error, setError] = useState('');
+  const [range, setRange] = useState('24h');
+  const [series, setSeries] = useState<Record<string, CounterPoint[]>>({});
   useEffect(() => {
     let cancel = false;
     fetchDeviceErrors(ip)
@@ -446,6 +465,20 @@ export function ErrorsSection({ ip }: { ip: string }) {
       cancel = true;
     };
   }, [ip]);
+  useEffect(() => {
+    let cancel = false;
+    const span = errorSpan(range);
+    fetchCounters(ip, span.from, span.to)
+      .then((next) => {
+        if (!cancel) setSeries(next);
+      })
+      .catch(() => {
+        if (!cancel) setSeries({});
+      });
+    return () => {
+      cancel = true;
+    };
+  }, [ip, range]);
   if (!body && !error) return <Note>Reading errors…</Note>;
   if (error && !body) return <Note>{error}</Note>;
   if (!body) return null;
@@ -453,7 +486,24 @@ export function ErrorsSection({ ip }: { ip: string }) {
   return (
     <div className="flex flex-col gap-4 py-3">
       {body.error ? <p className="px-4 text-sm text-down">{body.error}</p> : null}
-      {empty ? <Note>No interface, syslog, reachability, link, or spanning-tree errors.</Note> : null}
+      <div className="flex flex-wrap items-center gap-3 px-4">
+        <Select ariaLabel="Error history" value={range} onValueChange={setRange} options={ERROR_RANGES} />
+        <p className="text-sm text-muted">Rates are new errors per second. Unknown protocols is IF-MIB ifInUnknownProtos. There is no standard unknown-unicast counter. CRC is EtherLike FCS errors from the poller.</p>
+      </div>
+      {Object.keys(series).length ? (
+        <div className="flex flex-col gap-3">
+          {Object.entries(series).map(([index, points]) => {
+            const named = body.interfaces.find((row) => row.index === index);
+            return (
+              <section key={index} className="px-4">
+                <h3 className="font-mono text-sm">{named?.name || `Interface ${index}`}</h3>
+                {points.length < 2 ? <p className="mt-2 text-sm text-muted">Collecting data… ({points.length}/2)</p> : <CounterChart points={points} />}
+              </section>
+            );
+          })}
+        </div>
+      ) : null}
+      {empty && !Object.keys(series).length ? <Note>No interface, syslog, reachability, link, or spanning-tree errors.</Note> : null}
       {body.interfaces.length ? (
         <section>
           <h3 className="px-4 font-mono text-xs uppercase tracking-widest text-faint">Interface</h3>
@@ -462,7 +512,7 @@ export function ErrorsSection({ ip }: { ip: string }) {
               <li key={row.index} className="border-b border-line px-4 py-2 text-sm">
                 <span className="font-mono">{row.name}</span>
                 <span className="mt-1 block text-muted">
-                  In errors {row.inErrors.toLocaleString()} · In discards {row.inDiscards.toLocaleString()} · Out errors {row.outErrors.toLocaleString()} · Out discards {row.outDiscards.toLocaleString()}
+                  In errors {row.inErrors.toLocaleString()} · In discards {row.inDiscards.toLocaleString()} · Out errors {row.outErrors.toLocaleString()} · Out discards {row.outDiscards.toLocaleString()} · Unknown protocols {(row.inUnknown || 0).toLocaleString()} · CRC {(row.crc || 0).toLocaleString()}
                 </span>
               </li>
             ))}

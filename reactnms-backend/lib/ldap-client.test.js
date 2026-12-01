@@ -68,6 +68,11 @@ function protocolOp(buf) {
 }
 
 function searchKind(text) {
+  if (text.includes('1.2.840.113556.1.4.1941') && text.includes('memberOf')) return 'chainMemberOf';
+  if (text.includes('1.2.840.113556.1.4.1941')) return 'chainMember';
+  if (text.includes('primaryGroupID')) return 'primaryGroup';
+  if (text.includes('objectSid')) return 'objectSid';
+  if (text.includes('memberUid')) return 'memberUid';
   if (text.includes('uniqueMember')) return 'uniqueMember';
   if (text.includes('memberOf')) return 'memberOf';
   if (text.includes('member')) return 'member';
@@ -93,7 +98,7 @@ function directoryServer(state) {
       const kind = searchKind(text);
       state.searches.push(kind);
       if (kind === 'user') {
-        writeSearch(socket, state.userFound ? USER_DN : '');
+        writeSearch(socket, state.userFound ? (state.foundDn || USER_DN) : '');
         return;
       }
       writeSearch(socket, state.allowGroup ? USER_DN : '');
@@ -188,7 +193,7 @@ test('a group member can sign in and a non-member cannot', async () => {
     });
     assert.equal(outsider.ok, false);
     assert.equal(outsider.error, 'This account is not in the required group');
-    assert.deepEqual(state.searches, ['user', 'memberOf', 'member', 'uniqueMember']);
+    assert.deepEqual(state.searches, ['user', 'memberOf', 'member', 'uniqueMember', 'memberUid', 'chainMemberOf', 'chainMember', 'primaryGroup', 'objectSid']);
     assert.equal(state.userBinds, 0);
 
     state.allowGroup = true;
@@ -221,6 +226,49 @@ test('a group member can sign in and a non-member cannot', async () => {
     });
     assert.equal(bindRejected.ok, false);
     assert.equal(bindRejected.error, 'The directory bind account was rejected');
+  } finally {
+    server.close();
+  }
+});
+
+test('an OU requirement allows accounts under that OU and rejects the rest', async () => {
+  const state = { allowGroup: false, userFound: true, foundDn: 'CN=ada,OU=Net,OU=People,DC=example,DC=com', rejectService: false, rejectUser: false, searches: [], userBinds: 0 };
+  const server = directoryServer(state);
+  await listen(server);
+  const { port } = server.address();
+  const url = `ldap://127.0.0.1:${port}`;
+  const groupDn = 'OU=People,DC=example,DC=com';
+  try {
+    const inside = await authenticateDirectory({
+      url,
+      username: 'ada',
+      password: 'secret',
+      mode: 'ad',
+      baseDn: BASE_DN,
+      groupDn,
+      bindDn: BIND_DN,
+      bindPassword: 'bind-secret',
+    });
+    assert.equal(inside.ok, true);
+    assert.deepEqual(state.searches, ['user']);
+
+    state.foundDn = 'CN=ada,OU=Other,DC=example,DC=com';
+    state.searches = [];
+    state.userBinds = 0;
+    const outside = await authenticateDirectory({
+      url,
+      username: 'ada',
+      password: 'secret',
+      mode: 'ad',
+      baseDn: BASE_DN,
+      groupDn,
+      bindDn: BIND_DN,
+      bindPassword: 'bind-secret',
+    });
+    assert.equal(outside.ok, false);
+    assert.equal(outside.error, 'This account is not under the required OU');
+    assert.deepEqual(state.searches, ['user']);
+    assert.equal(state.userBinds, 0);
   } finally {
     server.close();
   }

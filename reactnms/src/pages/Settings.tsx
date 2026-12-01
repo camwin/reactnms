@@ -17,6 +17,7 @@ import {
   fetchPoller,
   logout,
   saveAuthSettings,
+  saveBranding,
   saveDiscoveryConfig,
   saveServiceAccount,
   saveSyslog,
@@ -56,6 +57,14 @@ export default function Settings() {
   const [passwordSet, setPasswordSet] = useState(false);
   const [enableSet, setEnableSet] = useState(false);
   const [accountNote, setAccountNote] = useState('');
+  const [jumpHost, setJumpHost] = useState('');
+  const [jumpUser, setJumpUser] = useState('');
+  const [jumpPassword, setJumpPassword] = useState('');
+  const [jumpPasswordSet, setJumpPasswordSet] = useState(false);
+  const [clearJumpPassword, setClearJumpPassword] = useState(false);
+  const [networkName, setNetworkName] = useState('Network');
+  const [favicon, setFavicon] = useState('');
+  const [brandNote, setBrandNote] = useState('');
   const [backupEnabled, setBackupEnabled] = useState(false);
   const [backupCron, setBackupCron] = useState('0 2 * * *');
   const [backupLastRun, setBackupLastRun] = useState<string | null>(null);
@@ -86,6 +95,13 @@ export default function Settings() {
           setAccountUser(account.username || '');
           setPasswordSet(!!account.passwordSet);
           setEnableSet(!!account.enableSet);
+          setJumpHost(account.jumpHost || '');
+          setJumpUser(account.jumpUser || '');
+          setJumpPasswordSet(!!account.jumpPasswordSet);
+        }
+        if (cfg.branding) {
+          setNetworkName(cfg.branding.networkName || 'Network');
+          setFavicon(cfg.branding.favicon || '');
         }
         if (cfg.auth) setAuth(cfg.auth);
         if (cfg.backupSchedule) {
@@ -171,6 +187,34 @@ export default function Settings() {
         <p className="mt-1 text-sm text-muted">NetBox, the SNMP credential bank, the poller, and device access are stored with discovery config.</p>
       </div>
 
+      <Panel title="Branding">
+        <div className="flex max-w-lg flex-col gap-3 px-4 py-4">
+          <p className="text-sm text-muted">
+            The network name is the subtitle under ReactNMS. Leave the favicon blank to use the ReactNMS mark. A value can be a site path such as /favicon.svg or an http(s) URL.
+          </p>
+          <Input aria-label="Network name" placeholder="Network name" value={networkName} onChange={(event) => setNetworkName(event.target.value)} />
+          <Input aria-label="Favicon URL" placeholder="Favicon URL, blank for the ReactNMS logo" value={favicon} onChange={(event) => setFavicon(event.target.value)} />
+          <div className="flex items-center gap-3">
+            <Button
+              tone="solid"
+              onClick={() => {
+                setBrandNote('Saving…');
+                saveBranding({ networkName: networkName.trim() || 'Network', favicon: favicon.trim() })
+                  .then((saved) => {
+                    setNetworkName(saved.networkName);
+                    setFavicon(saved.favicon);
+                    setBrandNote('Saved');
+                  })
+                  .catch((err: unknown) => setBrandNote(err instanceof Error ? err.message : 'Could not save branding'));
+              }}
+            >
+              Save branding
+            </Button>
+            {brandNote ? <span className="text-sm text-muted">{brandNote}</span> : null}
+          </div>
+        </div>
+      </Panel>
+
       <Panel title="NetBox">
         <div className="flex max-w-lg flex-col gap-3 px-4 py-4">
           <p className="text-sm text-muted">
@@ -214,7 +258,7 @@ export default function Settings() {
       <Panel title="Interface ignore">
         <div className="flex max-w-lg flex-col gap-3 px-4 py-4">
           <p className="text-sm text-muted">
-            One regular expression per line. Matching names are not auto-selected, and saving removes interfaces that are already tracked when the stored name matches. An index with no stored name stays until the next discovery. Clearing the list does not put removed interfaces back. The match is case-insensitive, and a leading flag such as (?i)^unrouted\d+$ is accepted. (?-i) makes that one pattern case-sensitive. VLAN SVIs are ignored by default because the interface table has no routed bit. Remove the vlan lines if those interfaces should be monitored. Port-channels and management interfaces are not ignored.
+            One pattern per line. Matching names are not monitored, and saving drops tracked interfaces that already match. Case-insensitive, unless a line starts with (?-i). An invalid pattern is matched as plain text.
           </p>
           <textarea
             aria-label="Interface ignore patterns"
@@ -224,7 +268,6 @@ export default function Settings() {
             spellCheck={false}
             className="min-h-48 rounded-lg border border-line bg-bg px-3 py-2 font-mono text-sm"
           />
-          <p className="text-sm text-muted">Clear the list and save to track every interface name. An invalid pattern is treated as a substring.</p>
           <div>
             <Button tone="solid" onClick={save}>
               Save interface ignore
@@ -324,6 +367,16 @@ export default function Settings() {
           <Input aria-label="Service account username" placeholder="Username" value={accountUser} onChange={(event) => setAccountUser(event.target.value)} />
           <Input aria-label="Service account password" type="password" placeholder={passwordSet ? 'Password saved' : 'Password'} value={accountPassword} onChange={(event) => setAccountPassword(event.target.value)} />
           <Input aria-label="Enable secret" type="password" placeholder={enableSet ? 'Enable secret saved' : 'Enable secret, optional'} value={accountEnable} onChange={(event) => setAccountEnable(event.target.value)} />
+          <p className="text-sm text-muted">Optional jump host. The backup connects there first, then to the device. Leave the jump password blank to reuse the service account password.</p>
+          <Input aria-label="Jump host" placeholder="Jump host, optional" value={jumpHost} onChange={(event) => setJumpHost(event.target.value)} />
+          <Input aria-label="Jump user" placeholder="Jump user, optional" value={jumpUser} onChange={(event) => setJumpUser(event.target.value)} />
+          <Input aria-label="Jump password" type="password" placeholder={jumpPasswordSet ? 'Jump password saved' : 'Jump password, optional'} value={jumpPassword} onChange={(event) => setJumpPassword(event.target.value)} />
+          {jumpPasswordSet ? (
+            <label className="inline-flex min-h-11 items-center gap-2 text-sm">
+              <Checkbox checked={clearJumpPassword} onCheckedChange={(checked) => setClearJumpPassword(checked === true)} />
+              Remove the stored jump password
+            </label>
+          ) : null}
           {enableSet ? (
             <label className="inline-flex min-h-11 items-center gap-2 text-sm">
               <Checkbox checked={clearEnable} onCheckedChange={(checked) => setClearEnable(checked === true)} />
@@ -355,6 +408,10 @@ export default function Settings() {
                   password: accountPassword,
                   enable: accountEnable,
                   clearEnable,
+                  jumpHost,
+                  jumpUser,
+                  jumpPassword,
+                  clearJumpPassword,
                   schedule: { enabled: backupEnabled, cron: backupCron.trim() },
                 })
                   .then((saved) => {
@@ -363,6 +420,11 @@ export default function Settings() {
                     setAccountPassword('');
                     setAccountEnable('');
                     setClearEnable(false);
+                    setJumpHost(saved.jumpHost || '');
+                    setJumpUser(saved.jumpUser || '');
+                    setJumpPassword('');
+                    setJumpPasswordSet(!!saved.jumpPasswordSet);
+                    setClearJumpPassword(false);
                     if (saved.backupSchedule) {
                       setBackupEnabled(!!saved.backupSchedule.enabled);
                       setBackupCron(saved.backupSchedule.cron || '0 2 * * *');
@@ -507,7 +569,7 @@ function DirectoryFields({
       <Input id={`${idPrefix}-base`} aria-label={`${serverLabel} search base DN`} placeholder="DC=example,DC=com" value={baseDn} onChange={(event) => setBaseDn(event.target.value)} />
       <Label htmlFor={`${idPrefix}-group`}>Required group DN</Label>
       <Input id={`${idPrefix}-group`} aria-label={`${serverLabel} required group DN`} placeholder="CN=ReactNMS,OU=Groups,DC=example,DC=com" value={groupDn} onChange={(event) => setGroupDn(event.target.value)} />
-      <p className="text-xs text-muted">Sign-in is allowed only when this group lists the account, or the account lists this group. Active Directory does not list a user's primary group here, so choose a group the account was added to.</p>
+      <p className="text-xs text-muted">A value starting with CN= is a group. Nested Active Directory groups count, including the account's primary group. A value starting with OU= allows any account in that organizational unit. It does not allow every group inside the OU.</p>
       <Label htmlFor={`${idPrefix}-filter`}>User filter</Label>
       <Input id={`${idPrefix}-filter`} aria-label={`${serverLabel} user filter`} value={userFilter} onChange={(event) => setUserFilter(event.target.value)} className="font-mono" />
       <p className="text-xs text-muted">{filterHelp}</p>

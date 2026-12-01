@@ -58,11 +58,12 @@ export function redact(text, secrets) {
   return out;
 }
 
-export function runBackup({ host, username, password, enable, deviceType, timeoutMs = 90000 }) {
+export function runBackup({ host, username, password, enable, deviceType, jumpHost = '', jumpUser = '', jumpPassword = '', timeoutMs = 90000 }) {
   const type = normalizeDeviceType(deviceType);
   if (!type) return Promise.resolve({ ok: false, error: 'Unknown device type', config: '' });
   if (!username || !password) return Promise.resolve({ ok: false, error: 'Service account username and password are required', config: '' });
   const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'backup_config.py');
+  const secrets = [password, enable, jumpPassword];
   const payload = JSON.stringify({
     host,
     username,
@@ -70,6 +71,9 @@ export function runBackup({ host, username, password, enable, deviceType, timeou
     secret: enable || '',
     device_type: type,
     command: backupCommand(type),
+    jump_host: jumpHost || '',
+    jump_user: jumpUser || '',
+    jump_password: jumpPassword || '',
   });
   return new Promise((resolve) => {
     let child;
@@ -95,7 +99,7 @@ export function runBackup({ host, username, password, enable, deviceType, timeou
     child.stdout.on('data', (buf) => { stdout += buf.toString('utf8'); });
     child.stderr.on('data', (buf) => { stderr += buf.toString('utf8'); });
     child.on('error', (err) => {
-      finish({ ok: false, error: err?.code === 'ENOENT' ? 'Python is not installed' : redact(err.message, [password, enable]), config: '' });
+      finish({ ok: false, error: err?.code === 'ENOENT' ? 'Python is not installed' : redact(err.message, secrets), config: '' });
     });
     child.on('close', (code) => {
       let parsed = null;
@@ -104,7 +108,7 @@ export function runBackup({ host, username, password, enable, deviceType, timeou
         finish({ ok: true, config: String(parsed.config || '').slice(0, 2_000_000), error: '' });
         return;
       }
-      const message = parsed?.error || redact(stderr, [password, enable]) || `backup exited ${code}`;
+      const message = parsed?.error || redact(stderr, secrets) || `backup exited ${code}`;
       const friendly = /No module named ['"](?:netmiko|paramiko)['"]/i.test(message) ? 'Netmiko is not installed' : String(message).slice(0, 500);
       finish({ ok: false, config: '', error: friendly });
     });

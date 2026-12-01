@@ -13,68 +13,92 @@ function shortName(device: DiscoveredDevice) {
 }
 
 function layoutMap(view: TopologyView) {
-  const colW = 200;
-  const rowH = 64;
-  const padX = 28;
-  const padTop = 40;
-  const gap = 16;
-  const built: { site: string; w: number; h: number; nodes: { device: DiscoveredDevice; x: number; y: number; label: string }[] }[] = [];
-  let maxW = 560;
+  const pad = 56;
+  const gap = 36;
+  const labelRoom = 132;
+  const built: { site: string; w: number; h: number; cx: number; cy: number; nodes: { device: DiscoveredDevice; x: number; y: number; label: string }[] }[] = [];
+  let maxW = 640;
 
   for (const site of view.sites) {
     const list = site.devices;
-    const cols = Math.min(4, Math.max(1, list.length));
-    const rows = Math.ceil(list.length / cols);
-    const w = Math.max(280, padX * 2 + cols * colW);
-    const h = padTop + rows * rowH + 12;
+    const count = Math.max(1, list.length);
+    const radius = list.length <= 1 ? 0 : Math.max(180, Math.ceil(120 / Math.sin(Math.PI / count)));
+    const w = pad * 2 + Math.max(240, radius * 2) + labelRoom;
+    const h = 40 + pad + Math.max(140, radius * 2) + pad;
     maxW = Math.max(maxW, w);
-    const local: { device: DiscoveredDevice; x: number; y: number; label: string }[] = [];
-    list.forEach((device, index) => {
-      const col = index % cols;
-      const row = Math.floor(index / cols);
-      local.push({
+    const cx = pad + Math.max(120, radius);
+    const cy = 40 + pad + Math.max(70, radius);
+    const nodes = list.map((device, index) => {
+      const angle = list.length <= 1 ? -Math.PI / 2 : -Math.PI / 2 + (index * 2 * Math.PI) / count;
+      return {
         device,
-        x: padX + col * colW + 22,
-        y: padTop + row * rowH + 18,
+        x: list.length <= 1 ? cx : cx + Math.cos(angle) * radius,
+        y: list.length <= 1 ? cy : cy + Math.sin(angle) * radius,
         label: shortName(device),
-      });
+      };
     });
-    built.push({ site: site.name, w, h, nodes: local });
+    built.push({ site: site.name, w, h, cx, cy, nodes });
   }
 
-  const canvas = maxW + 48;
-  let cursor = 20;
-  const frames: { site: string; x: number; y: number; w: number; h: number }[] = [];
+  const canvas = maxW + 80;
+  let cursor = 24;
+  const frames: { site: string; x: number; y: number; w: number; h: number; cx: number; cy: number }[] = [];
   const nodes: { device: DiscoveredDevice; x: number; y: number; label: string }[] = [];
+  const siteAt = new Map<string, { cx: number; cy: number }>();
   for (const site of built) {
     const x = (canvas - site.w) / 2;
-    frames.push({ site: site.site, x, y: cursor, w: site.w, h: site.h });
-    for (const node of site.nodes) {
-      nodes.push({ ...node, x: x + node.x, y: cursor + node.y });
-    }
+    frames.push({ site: site.site, x, y: cursor, w: site.w, h: site.h, cx: x + site.cx, cy: cursor + site.cy });
+    siteAt.set(site.site, { cx: x + site.cx, cy: cursor + site.cy });
+    for (const node of site.nodes) nodes.push({ ...node, x: x + node.x, y: cursor + node.y });
     cursor += site.h + gap;
   }
 
+  const nodeSite = new Map<string, string>();
+  for (const site of view.sites) {
+    for (const device of site.devices) nodeSite.set(device.ip, site.name);
+  }
   const at = new Map(nodes.map((node) => [node.device.ip, node]));
   const lines = view.links.flatMap((link) => {
     const from = at.get(link.a);
     const to = at.get(link.b);
     if (!from || !to) return [];
-    return [{ ...link, x1: from.x, y1: from.y, x2: to.x, y2: to.y }];
+    const sameSite = nodeSite.get(link.a) && nodeSite.get(link.a) === nodeSite.get(link.b);
+    const home = siteAt.get(nodeSite.get(link.a) || '');
+    const mx = (from.x + to.x) / 2;
+    const my = (from.y + to.y) / 2;
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const len = Math.hypot(dx, dy) || 1;
+    let px = -dy / len;
+    let py = dx / len;
+    const awayX = sameSite && home ? home.cx : mx - 80;
+    const awayY = sameSite && home ? home.cy : my;
+    if ((awayX - mx) * px + (awayY - my) * py > 0) {
+      px = -px;
+      py = -py;
+    }
+    const bow = sameSite ? 42 : 72;
+    return [{ ...link, x1: from.x, y1: from.y, x2: to.x, y2: to.y, cx: mx + px * bow, cy: my + py * bow }];
   });
 
   const contentWidth = canvas;
-  const contentHeight = Math.max(220, cursor);
-  const zoom = 0.08;
-  const marginX = Math.round(contentWidth * zoom);
-  const marginY = Math.round(contentHeight * zoom);
-  const shift = <T extends { x: number; y: number }>(item: T): T => ({ ...item, x: item.x + marginX, y: item.y + marginY });
+  const contentHeight = Math.max(240, cursor);
+  const margin = 72;
+  const shift = <T extends { x: number; y: number }>(item: T): T => ({ ...item, x: item.x + margin, y: item.y + margin });
   return {
     frames: frames.map(shift),
     nodes: nodes.map(shift),
-    lines: lines.map((line) => ({ ...line, x1: line.x1 + marginX, y1: line.y1 + marginY, x2: line.x2 + marginX, y2: line.y2 + marginY })),
-    width: contentWidth + marginX * 2,
-    height: contentHeight + marginY * 2,
+    lines: lines.map((line) => ({
+      ...line,
+      x1: line.x1 + margin,
+      y1: line.y1 + margin,
+      x2: line.x2 + margin,
+      y2: line.y2 + margin,
+      cx: line.cx + margin,
+      cy: line.cy + margin,
+    })),
+    width: contentWidth + margin * 2,
+    height: contentHeight + margin * 2,
   };
 }
 
@@ -185,6 +209,7 @@ export default function Topology() {
           </Link>
         </p>
       ) : (
+        <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="overflow-hidden rounded-xl border border-line bg-surface">
           <div className="max-h-[70vh] overflow-auto">
             <svg
@@ -202,12 +227,10 @@ export default function Topology() {
                 </g>
               ))}
               {map.lines.map((line) => (
-                <line
+                <path
                   key={`${line.a}|${line.b}`}
-                  x1={line.x1}
-                  y1={line.y1}
-                  x2={line.x2}
-                  y2={line.y2}
+                  d={`M ${line.x1} ${line.y1} Q ${line.cx} ${line.cy} ${line.x2} ${line.y2}`}
+                  fill="none"
                   className={line.protocol === 'cdp' ? 'stroke-accent' : 'stroke-warn'}
                   strokeWidth={selected && (line.a === selected || line.b === selected) ? 3 : 1.5}
                 />
@@ -223,11 +246,11 @@ export default function Topology() {
                     aria-label={node.device.sysName || node.device.ip}
                     aria-pressed={on}
                     className="cursor-pointer"
-                    onClick={() => setSelected(node.device.ip)}
+                    onClick={() => setSelected((current) => (current === node.device.ip ? null : node.device.ip))}
                     onKeyDown={(event) => {
                       if (event.key === 'Enter' || event.key === ' ') {
                         event.preventDefault();
-                        setSelected(node.device.ip);
+                        setSelected((current) => (current === node.device.ip ? null : node.device.ip));
                       }
                     }}
                   >
@@ -248,9 +271,7 @@ export default function Topology() {
             <span className="text-warn">LLDP</span>
           </div>
         </div>
-      )}
-
-      <section className="rounded-xl border border-line bg-surface px-4 py-4">
+        <aside className="rounded-xl border border-line bg-surface px-4 py-4 lg:sticky lg:top-20">
         {current ? (
           <div className="flex flex-col gap-2">
             <h2 className="font-mono text-lg font-semibold">{current.sysName || current.ip}</h2>
@@ -273,9 +294,11 @@ export default function Topology() {
             </Link>
           </div>
         ) : (
-          <p className="text-sm text-muted">Select a node.</p>
+          <p className="text-sm text-muted">Select a node. Select it again to close this panel.</p>
         )}
-      </section>
+        </aside>
+        </div>
+      )}
     </div>
   );
 }

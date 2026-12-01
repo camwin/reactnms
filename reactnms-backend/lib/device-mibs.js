@@ -14,7 +14,7 @@ export const JUNIPER_VLAN_COLUMNS = [2, 5];
 export const JUNIPER_LEGACY_VLAN_TABLE = '1.3.6.1.4.1.2636.3.40.1.5.1.1';
 export const JUNIPER_LEGACY_VLAN_COLUMNS = [2, 1];
 export const ENTITY_TABLE = '1.3.6.1.2.1.47.1.1.1';
-export const ENTITY_COLUMNS = [2, 7, 5, 11, 13, 12];
+export const ENTITY_COLUMNS = [2, 4, 5, 6, 7, 11, 12, 13];
 export const ENTITY_PORT = 10;
 
 const ROUTE_PROTOS = {

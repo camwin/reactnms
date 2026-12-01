@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Search } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { fetchDiscoveryResults, fetchDiscoveryStatus, type DiscoveredDevice } from '@/lib/api';
+import { StackLabel } from '@/pages/stack-panel';
 import { formatAgo, formatWhen } from '@/lib/format';
 
 const PAGE_SIZE = 25;
@@ -190,6 +191,7 @@ export default function Devices() {
                       <Link to={`/devices/${encodeURIComponent(device.ip)}`} className="font-mono text-sm" onClick={(event) => event.stopPropagation()}>
                         {hostname(device)}
                       </Link>
+                      <StackLabel count={device.stackCount || 0} ring={device.stackRing} />
                     </td>
                     <td className="px-4 py-3 font-mono text-sm text-muted">{device.ip}</td>
                     <td className="max-w-xs truncate px-4 py-3 text-sm text-muted" title={device.sysDescr || undefined}>
