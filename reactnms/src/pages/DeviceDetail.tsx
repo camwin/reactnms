@@ -25,7 +25,7 @@ import {
 } from '@/lib/api';
 import { formatSnmpUptime, formatWhen } from '@/lib/format';
 import { DeviceSection } from '@/pages/device-sections';
-import { StackPicture, StackSection } from '@/pages/stack-panel';
+import { StackPicture } from '@/pages/stack-panel';
 
 const RANGES: { value: TrafficRange; label: string }[] = [
   { value: '1h', label: 'Last hour' },
@@ -72,6 +72,7 @@ export default function DeviceDetail() {
   const [fromText, setFromText] = useState('');
   const [toText, setToText] = useState('');
   const [stack, setStack] = useState<DeviceStack | null>(null);
+  const [stackRefreshing, setStackRefreshing] = useState(false);
   const [realtime, setRealtime] = useState(true);
   const [stats, setStats] = useState<DeviceStats | null>(null);
   const [chartNote, setChartNote] = useState('');
@@ -217,6 +218,15 @@ export default function DeviceDetail() {
     };
   }, [ip, reloadKey]);
 
+  function reloadStack() {
+    if (!ip) return;
+    setStackRefreshing(true);
+    fetchDeviceStack(ip, true)
+      .then((body) => setStack(body.stack && body.stack.members.length > 1 ? body.stack : null))
+      .catch(() => setStack(null))
+      .finally(() => setStackRefreshing(false));
+  }
+
   function historyWindow() {
     const from = new Date(fromText).getTime();
     const to = new Date(toText).getTime();
@@ -263,7 +273,6 @@ export default function DeviceDetail() {
 
   const tabs = [
     { id: 'interfaces', label: 'Interfaces' },
-    ...((device.stackCount || 0) > 1 || stack ? [{ id: 'stack', label: `Stack of ${stack?.count || device.stackCount || 2}` }] : []),
     ...(device.router ? [{ id: 'routing', label: 'Routing' }] : []),
     { id: 'alerts', label: 'Alerts' },
     { id: 'errors', label: 'Errors' },
@@ -318,9 +327,10 @@ export default function DeviceDetail() {
 
       {(stack || (device.stackCount || 0) > 1) ? (
         <StackPicture
+          stack={stack}
           count={stack?.count || device.stackCount || 0}
-          ring={stack?.ring || device.stackRing}
-          members={stack?.members}
+          refreshing={stackRefreshing}
+          onRefresh={reloadStack}
         />
       ) : null}
 
@@ -354,7 +364,7 @@ export default function DeviceDetail() {
         ))}
       </div>
 
-      {currentTab === 'stack' ? <StackSection ip={ip} /> : currentTab !== 'interfaces' ? <DeviceSection ip={ip} tab={currentTab} /> : selected.length === 0 ? (
+      {currentTab !== 'interfaces' ? <DeviceSection ip={ip} tab={currentTab} /> : selected.length === 0 ? (
         <p className="rounded-xl border border-line bg-surface px-4 py-6 text-sm text-muted">
           No interfaces selected.{' '}
           <Link to={`/devices/${encodeURIComponent(ip)}/settings`} className="text-accent">

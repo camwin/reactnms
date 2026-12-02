@@ -17,7 +17,7 @@ import { createPollStats } from './lib/poll-stats.js';
 import { createSyslogStore, normalizeSyslogConfig, parseSyslog } from './lib/syslog.js';
 import { decryptSecret, encryptSecret, loadKey, normalizeServiceAccount, publicServiceAccount } from './lib/secret-box.js';
 import { counterHistory, ensureCounterTables, recordCounters, thinSeries } from './lib/counter-history.js';
-import { applyCiscoStack, applyInterfaceMap, buildStack } from './lib/stacks.js';
+import { applyCiscoStack, applyExtremeStack, applyInterfaceMap, buildStack, mergeStacks, stackFromInterfaces } from './lib/stacks.js';
 import { intentDiffs } from './lib/intent.js';
 import { DEVICE_TYPES, deviceTypeFromDescr, normalizeDeviceType, runBackup } from './lib/config-backup.js';
 import { createCatalog } from './lib/catalog.js';
@@ -1541,29 +1541,75 @@ function saveStackDoc(ip, stack) {
   return stack;
 }
 
-function refreshStackPorts(ip) {
-  const stack = loadStack(ip);
-  if (!stack) return;
-  let ifaces = [];
+function interfaceRows(ip) {
   try {
-    ifaces = db.prepare('SELECT if_index AS "index", name, oper_status AS operStatus FROM interfaces WHERE ip = ?').all(ip);
+    return db.prepare('SELECT if_index AS "index", name, oper_status AS operStatus FROM interfaces WHERE ip = ?').all(ip);
   } catch {
-    ifaces = [];
+    return [];
   }
-  saveStackDoc(ip, applyInterfaceMap(stack, ifaces));
+}
+
+function storedInterfaces(ip) {
+  try {
+    return db.prepare(`
+      SELECT if_index AS "index", name, alias, admin_status AS adminStatus, oper_status AS operStatus, speed
+      FROM interfaces WHERE ip = ?
+    `).all(ip).map((row) => ({
+      index: String(row.index),
+      name: row.name || '',
+      type: 0,
+      speed: Number(row.speed || 0),
+      adminStatus: Number(row.adminStatus || 0),
+      operStatus: Number(row.operStatus || 0),
+      inOctets: 0,
+      outOctets: 0,
+      alias: row.alias || '',
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function withSerials(ip, stack) {
+  if (!stack) return stack;
+  let rows = [];
+  try {
+    rows = db.prepare('SELECT name, model, serial FROM device_serial WHERE ip = ?').all(ip);
+  } catch {
+    rows = [];
+  }
+  const byMember = new Map();
+  for (const row of rows) {
+    const match = String(row.name || '').match(/^switch\s+(\d+)$/i);
+    if (match) byMember.set(Number(match[1]), row);
+  }
+  return {
+    ...stack,
+    members: stack.members.map((member) => {
+      const found = byMember.get(member.memberId);
+      if (!found) return member;
+      return {
+        ...member,
+        model: member.model || found.model || '',
+        serialNumber: member.serialNumber || found.serial || '',
+      };
+    }),
+  };
+}
+
+function refreshStackPorts(ip) {
+  const ifaces = interfaceRows(ip);
+  const stack = mergeStacks(loadStack(ip), stackFromInterfaces(ifaces, descrOf(ip)));
+  if (!stack) return;
+  saveStackDoc(ip, applyInterfaceMap(withSerials(ip, stack), ifaces));
 }
 
 function rememberStack(ip, table, cisco) {
-  let stack = buildStack(table);
+  const ifaces = interfaceRows(ip);
+  let stack = mergeStacks(loadStack(ip), mergeStacks(buildStack(table), stackFromInterfaces(ifaces, descrOf(ip))));
   if (!stack) return saveStackDoc(ip, null);
-  let ifaces = [];
-  try {
-    ifaces = db.prepare('SELECT if_index AS "index", name, oper_status AS operStatus FROM interfaces WHERE ip = ?').all(ip);
-  } catch {
-    ifaces = [];
-  }
-  stack = applyInterfaceMap(stack, ifaces);
-  if (cisco?.table) stack = applyCiscoStack(stack, cisco.table, cisco.ringValue);
+  stack = applyInterfaceMap(withSerials(ip, stack), ifaces);
+  if (cisco?.table) stack = applyCiscoStack(stack, cisco.table, cisco.ringValue, cisco);
   return saveStackDoc(ip, stack);
 }
 
@@ -1837,31 +1883,42 @@ app.get('/api/devices/:ip', async (req, res) => {
 
     const extra = await sessionGet(session, [SYS_SERVICES_OID, IP_FORWARDING_OID], 2000);
     const router = isRouter(varbindNumber(extra?.[1]), varbindNumber(extra?.[0]));
-    const read = await readInterfaces(session, 8000);
-    const interfaces = read.interfaces;
+    const kind = deviceTypeFromDescr(sys.sysDescr);
+    const extreme = kind === 'extreme_exos' || kind === 'extreme_vsp' || /extreme/i.test(sys.sysDescr || '');
+    let interfaces = [];
+    let aliasOk = false;
+    if (extreme) {
+      interfaces = storedInterfaces(ip);
+      aliasOk = true;
+    } else {
+      const read = await readInterfaces(session, 8000);
+      interfaces = read.interfaces;
+      aliasOk = read.aliasOk;
+    }
     clearTimeout(timeout);
     try { session.close(); } catch {}
-    recordTraffic(ip, interfaces);
-    const stored = read.aliasOk ? {} : getDescriptions(ip);
-    if (read.aliasOk) writeAliases(ip, interfaces);
+    if (!extreme) recordTraffic(ip, interfaces);
+    const storedAliases = aliasOk ? {} : getDescriptions(ip);
+    if (aliasOk && !extreme) writeAliases(ip, interfaces);
     interfaces.forEach((iface) => {
-      if (!read.aliasOk) iface.alias = stored[String(iface.index)] || '';
+      if (!aliasOk) iface.alias = storedAliases[String(iface.index)] || '';
       iface.customDesc = iface.alias || '';
       iface.ignored = interfaceIgnored(iface.name, ignorePatterns());
     });
     const known = (discoveryConfig.results || []).find((device) => device.ip === ip);
+    const stackDoc = loadStack(ip);
     if (!res.headersSent) {
       res.json({
         ip,
         credential: credLabel(cred),
         discoveredAt: known?.discoveredAt || null,
         addresses: known?.addresses || [ip],
-        aliasKnown: read.aliasOk,
+        aliasKnown: aliasOk,
         router,
         configEnabled: !!discoveryConfig.serviceAccount?.enabled,
         serials: catalog.serialsFor(ip).map((row) => row.serial).filter(Boolean).join(', '),
-        stackCount: loadStack(ip)?.members?.length || 0,
-        stackRing: loadStack(ip)?.ring || '',
+        stackCount: stackDoc?.members?.length || 0,
+        stackRing: stackDoc?.ring || '',
         ...sys,
         interfaces,
       });
@@ -2673,28 +2730,290 @@ app.get('/api/devices/:ip/counters', (req, res) => {
 });
 
 const CISCO_STACK_TABLE = '1.3.6.1.4.1.9.9.500.1.2.1';
+const CISCO_PORT_TABLE = '1.3.6.1.4.1.9.9.500.1.2.2';
 const CISCO_RING_OID = '1.3.6.1.4.1.9.9.500.1.1.3.0';
+const EXTREME_MEMBER_TABLE = '1.3.6.1.4.1.1916.1.33.2';
+const EXTREME_PORT_TABLE = '1.3.6.1.4.1.1916.1.33.3';
+const STACK_FRESH_MS = 10 * 60 * 1000;
+const ENTITY_DESCR_OID = `${ENTITY_TABLE}.1.2`;
+const ENTITY_CLASS_OID = `${ENTITY_TABLE}.1.5`;
+const ENTITY_NAME_OID = `${ENTITY_TABLE}.1.7`;
+const ENTITY_SERIAL_OID = `${ENTITY_TABLE}.1.11`;
+const ENTITY_MODEL_OID = `${ENTITY_TABLE}.1.13`;
+const IF_NAME_OID = '1.3.6.1.2.1.31.1.1.1.1';
+const IF_DESCR_OID = '1.3.6.1.2.1.2.2.1.2';
+
+async function sessionGetMany(session, oids, timeoutMs) {
+  const values = {};
+  for (let offset = 0; offset < oids.length; offset += 12) {
+    const slice = oids.slice(offset, offset + 12);
+    const varbinds = await sessionGet(session, slice, timeoutMs);
+    if (!varbinds) continue;
+    slice.forEach((oid, index) => {
+      const vb = varbinds[index];
+      if (!varbindOk(vb)) return;
+      values[oid] = vb.value;
+    });
+  }
+  return values;
+}
+
+async function readIdentityMap(session, indexes) {
+  const ids = [...new Set(indexes.map((index) => String(index)).filter((index) => index && index !== '0' && index !== 'undefined'))];
+  const oids = ids.flatMap((index) => [
+    `${ENTITY_DESCR_OID}.${index}`,
+    `${ENTITY_NAME_OID}.${index}`,
+    `${ENTITY_SERIAL_OID}.${index}`,
+    `${ENTITY_MODEL_OID}.${index}`,
+  ]);
+  const values = await sessionGetMany(session, oids, 1500);
+  const identities = {};
+  for (const index of ids) {
+    identities[index] = {
+      descr: snmpText(values[`${ENTITY_DESCR_OID}.${index}`]),
+      name: snmpText(values[`${ENTITY_NAME_OID}.${index}`]),
+      serial: snmpText(values[`${ENTITY_SERIAL_OID}.${index}`]),
+      model: snmpText(values[`${ENTITY_MODEL_OID}.${index}`]),
+    };
+  }
+  return identities;
+}
+
+async function readPortNames(session, indexes) {
+  const ids = [...new Set(indexes.map((index) => String(index)).filter(Boolean))];
+  const oids = ids.flatMap((index) => [`${IF_NAME_OID}.${index}`, `${IF_DESCR_OID}.${index}`]);
+  const values = await sessionGetMany(session, oids, 1500);
+  const names = {};
+  for (const index of ids) {
+    names[index] = snmpText(values[`${IF_NAME_OID}.${index}`]) || snmpText(values[`${IF_DESCR_OID}.${index}`]);
+  }
+  return names;
+}
+
+function numberedRows(table, column) {
+  return Object.values(table || {}).filter((row) => Number(row?.[column] ?? row?.[String(column)]) > 0);
+}
+
+async function readCiscoVendor(session) {
+  const switches = await readTableColumns(session, CISCO_STACK_TABLE, [1, 3, 4, 6], 2000, 16);
+  if (!switches.ok || numberedRows(switches.table, 1).length < 2) return null;
+  const ring = await sessionGet(session, [CISCO_RING_OID], 1500);
+  const ports = await readTableColumns(session, CISCO_PORT_TABLE, [1, 2], 2000, 32);
+  const identities = await readIdentityMap(session, Object.keys(switches.table));
+  const portNames = ports.ok ? await readPortNames(session, Object.keys(ports.table)) : {};
+  return {
+    kind: 'cisco',
+    table: switches.table,
+    ringValue: varbindNumber(ring?.[0]),
+    ports: ports.ok ? ports.table : {},
+    portNames,
+    identities,
+  };
+}
+
+function ciscoIdentitiesComplete(vendor) {
+  return Object.entries(vendor?.table || {}).every(([index, row]) => {
+    const number = Number(row?.[1] ?? row?.['1']);
+    if (!number) return true;
+    return !!String(vendor.identities?.[index]?.serial || '').trim();
+  });
+}
+
+async function readSwitchModules(session) {
+  const classes = {};
+  const classPrefix = `${ENTITY_CLASS_OID}.`;
+  await sessionSubtree(session, ENTITY_CLASS_OID, 3500, (vb) => {
+    if (!varbindOk(vb)) return false;
+    const oid = String(vb.oid);
+    if (!oid.startsWith(classPrefix)) return false;
+    const classId = Number(vb.value);
+    if (classId === 3 || classId === 9) classes[oid.slice(classPrefix.length)] = classId;
+    return false;
+  });
+  const indexes = Object.keys(classes);
+  if (!indexes.length) return [];
+  const names = {};
+  const found = [];
+  const chunks = Math.min(16, Math.ceil(indexes.length / 12));
+  for (let chunk = 0; chunk < chunks && found.length < 9; chunk += 1) {
+    const slice = indexes.slice(chunk * 12, chunk * 12 + 12);
+    const values = await sessionGetMany(session, slice.map((index) => `${ENTITY_NAME_OID}.${index}`), 800);
+    for (const index of slice) {
+      const name = snmpText(values[`${ENTITY_NAME_OID}.${index}`]);
+      names[index] = name;
+      if (/^switch\s+\d+$/i.test(name)) found.push(index);
+    }
+  }
+  const named = found;
+  const chassis = Object.entries(classes).filter(([, classId]) => classId === 3).map(([index]) => index);
+  const targets = named.length >= 2 ? named : chassis;
+  if (!targets.length) return [];
+  const details = await sessionGetMany(session, targets.flatMap((index) => [
+    `${ENTITY_SERIAL_OID}.${index}`,
+    `${ENTITY_MODEL_OID}.${index}`,
+    `${ENTITY_DESCR_OID}.${index}`,
+  ]), 1500);
+  return targets.map((index) => {
+    const name = names[index] || '';
+    const match = name.match(/(\d+)/);
+    const model = snmpText(details[`${ENTITY_MODEL_OID}.${index}`]) || snmpText(details[`${ENTITY_DESCR_OID}.${index}`]);
+    return {
+      memberId: match ? Number(match[1]) : null,
+      model: /^switch\s+\d+$/i.test(model) ? '' : model,
+      serialNumber: snmpText(details[`${ENTITY_SERIAL_OID}.${index}`]),
+      entPhysicalIndex: index,
+    };
+  }).filter((row) => row.memberId);
+}
+
+async function readExtremeVendor(session) {
+  const members = await readTableColumns(session, EXTREME_MEMBER_TABLE, [1, 3, 4, 5, 6, 14], 2000, 16);
+  if (!members.ok || numberedRows(members.table, 1).length < 2) return null;
+  const ports = await readTableColumns(session, EXTREME_PORT_TABLE, [2, 4], 2000, 32);
+  const physical = Object.values(members.table).map((row) => row[5] ?? row['5']).filter((value) => Number(value) > 0);
+  const identities = await readIdentityMap(session, physical);
+  const portNames = ports.ok ? await readPortNames(session, Object.keys(ports.table)) : {};
+  return {
+    kind: 'extreme',
+    table: members.table,
+    ports: ports.ok ? ports.table : {},
+    portNames,
+    identities,
+  };
+}
+
+async function readVendorStack(session, descr, hinted) {
+  const kind = deviceTypeFromDescr(descr);
+  if (kind === 'extreme_exos' || kind === 'extreme_vsp' || /extreme/i.test(descr || '')) return readExtremeVendor(session);
+  const cisco = await readCiscoVendor(session);
+  if (cisco && ciscoIdentitiesComplete(cisco)) return cisco;
+  const modules = await readSwitchModules(session);
+  if (cisco) return { ...cisco, modules };
+  if (modules.length >= 2) return { kind: 'modules', members: modules };
+  if (hinted && !kind) return readExtremeVendor(session);
+  return null;
+}
+
+function vendorDocument(vendor) {
+  if (!vendor) return null;
+  if (vendor.kind === 'extreme') {
+    return applyExtremeStack(null, vendor.table, {
+      identities: vendor.identities,
+      ports: vendor.ports,
+      portNames: vendor.portNames,
+    });
+  }
+  if (vendor.kind === 'modules') {
+    const members = (vendor.members || []).filter((member) => member.memberId);
+    if (members.length < 2) return null;
+    return {
+      members: members.map((member) => ({
+        memberId: member.memberId,
+        role: 'Member',
+        operStatus: 'up',
+        model: member.model || '',
+        serialNumber: member.serialNumber || '',
+        priority: null,
+        entPhysicalIndex: member.entPhysicalIndex || '',
+      })),
+      sensors: [],
+      links: [],
+      ports: [],
+      cables: [],
+      ring: 'unknown',
+      count: members.length,
+      source: 'entity-modules',
+    };
+  }
+  return applyCiscoStack(null, vendor.table, vendor.ringValue, {
+    identities: vendor.identities,
+    ports: vendor.ports,
+    portNames: vendor.portNames,
+    modules: vendor.modules || [],
+  });
+}
+
+function noteMemberSerials(ip, stack) {
+  try {
+    const insert = db.prepare(`
+      INSERT INTO device_serial (ip, serial, name, model, updated_at)
+      SELECT ?, ?, ?, ?, ?
+      WHERE NOT EXISTS (
+        SELECT 1 FROM device_serial WHERE ip = ? AND lower(serial) = lower(?)
+      )
+    `);
+    const tx = db.transaction(() => {
+      for (const member of stack?.members || []) {
+        const serial = String(member.serialNumber || '').trim();
+        if (!serial) continue;
+        insert.run(ip, serial, `Switch ${member.memberId}`, member.model || '', Date.now(), ip, serial);
+      }
+    });
+    tx();
+  } catch {
+    /* serial catalog is optional for the stack diagram */
+  }
+}
+
+const stackMiss = new Map();
+
+function extremeDevice(ip) {
+  const descr = descrOf(ip);
+  const kind = deviceTypeFromDescr(descr);
+  return kind === 'extreme_exos' || kind === 'extreme_vsp' || /extreme/i.test(descr);
+}
+
+function stackLooksPresent(ip) {
+  if ((loadStack(ip)?.members?.length || 0) >= 2) return true;
+  if (stackFromInterfaces(interfaceRows(ip), descrOf(ip))) return true;
+  return extremeDevice(ip);
+}
+
+function stackFresh(stack) {
+  return !!(stack?.probedAt && Date.now() - Number(stack.probedAt) < STACK_FRESH_MS);
+}
+
+function stackMissFresh(ip) {
+  const at = stackMiss.get(ip);
+  return !!(at && Date.now() - at < STACK_FRESH_MS);
+}
+
+async function enrichStack(ip) {
+  const descr = descrOf(ip);
+  const ifaces = interfaceRows(ip);
+  const hinted = stackFromInterfaces(ifaces, descr);
+  let vendor = null;
+  await walkDevice(ip, 12000, async (session) => {
+    vendor = await readVendorStack(session, descr, !!hinted);
+  }, { pduTimeout: 1500 });
+  let stack = mergeStacks(vendorDocument(vendor), mergeStacks(loadStack(ip), hinted));
+  if (!stack) {
+    stackMiss.set(ip, Date.now());
+    return null;
+  }
+  stackMiss.delete(ip);
+  stack = applyInterfaceMap(withSerials(ip, stack), ifaces);
+  stack = { ...stack, probedAt: Date.now() };
+  noteMemberSerials(ip, stack);
+  return saveStackDoc(ip, stack);
+}
 
 app.get('/api/devices/:ip/stack', async (req, res) => {
   const ip = req.params.ip;
-  if (req.query.refresh === '1') {
+  const refresh = req.query.refresh === '1';
+  const shouldRead = refresh || (stackLooksPresent(ip) && !stackFresh(loadStack(ip)) && !stackMissFresh(ip));
+  let error = '';
+  if (shouldRead) {
     try {
-      await walkDevice(ip, 14000, async (session) => {
-        const result = await readTableColumns(session, ENTITY_TABLE, ENTITY_COLUMNS, 5000, 300);
-        if (!result.ok) return;
-        const cisco = await readTableColumns(session, CISCO_STACK_TABLE, [1, 3, 4, 6], 2500, 16);
-        let ringValue = null;
-        if (cisco.ok) {
-          const ring = await sessionGet(session, [CISCO_RING_OID], 1500);
-          ringValue = varbindNumber(ring?.[0]);
-        }
-        rememberStack(ip, result.table, cisco.ok ? { table: cisco.table, ringValue } : null);
-      }, manualSnmp);
+      await enrichStack(ip);
     } catch (err) {
-      return res.json({ stack: loadStack(ip), error: safeError(err) });
+      error = safeError(err);
+      const current = loadStack(ip);
+      if (current) saveStackDoc(ip, { ...current, probedAt: Date.now() });
+      else stackMiss.set(ip, Date.now());
     }
   }
-  res.json({ stack: loadStack(ip), error: '' });
+  res.json({ stack: loadStack(ip), error });
 });
 
 function netboxRoleName(device) {

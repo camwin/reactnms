@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useEffect, useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Select } from '@/components/ui/select';
 import { fetchTopology, saveTopologyDefault, scanTopology, type DiscoveredDevice, type TopologyLink, type TopologyView } from '@/lib/api';
@@ -105,11 +105,29 @@ function layoutMap(view: TopologyView) {
 const ALL = '__all__';
 
 export default function Topology() {
+  const [params, setParams] = useSearchParams();
   const [view, setView] = useState<TopologyView>({ sites: [], links: [], scanning: false, scanned: 0, total: 0, updatedAt: null, error: null, defaultSite: '', core: '' });
-  const [selected, setSelected] = useState<string | null>(null);
-  const [site, setSite] = useState(ALL);
   const [note, setNote] = useState('');
-  const appliedDefault = useRef(false);
+  const siteParam = params.get('site');
+  const selected = params.get('device');
+
+  function setSite(value: string) {
+    setParams((current) => {
+      const next = new URLSearchParams(current);
+      next.set('site', value);
+      next.delete('device');
+      return next;
+    });
+  }
+
+  function toggleSelected(ip: string) {
+    setParams((current) => {
+      const next = new URLSearchParams(current);
+      if (next.get('device') === ip) next.delete('device');
+      else next.set('device', ip);
+      return next;
+    }, { replace: true });
+  }
 
   useEffect(() => {
     let cancel = false;
@@ -119,11 +137,6 @@ export default function Topology() {
         if (cancel) return;
         setView(data);
         setNote('');
-        if (!appliedDefault.current) {
-          appliedDefault.current = true;
-          const core = data.core || data.defaultSite || '';
-          if (core && data.sites.some((item) => item.name === core)) setSite(core);
-        }
       } catch {
         if (!cancel) setNote('Could not load topology');
       }
@@ -136,8 +149,24 @@ export default function Topology() {
     };
   }, [view.scanning]);
 
-  const siteValue = site !== ALL && view.sites.some((item) => item.name === site) ? site : ALL;
+  const corePending = view.core || view.defaultSite || '';
+  useEffect(() => {
+    if (siteParam || !corePending || !view.sites.some((item) => item.name === corePending)) return;
+    setParams((current) => {
+      if (current.get('site')) return current;
+      const next = new URLSearchParams(current);
+      next.set('site', corePending);
+      return next;
+    }, { replace: true });
+  }, [siteParam, corePending, view.sites, setParams]);
+
   const coreName = view.core || view.defaultSite || '';
+  const siteListed = !!(siteParam && (siteParam === ALL || view.sites.some((item) => item.name === siteParam)));
+  const siteValue = siteListed
+    ? siteParam || ALL
+    : coreName && view.sites.some((item) => item.name === coreName) && !siteParam
+      ? coreName
+      : ALL;
   const shown = useMemo(() => {
     if (siteValue === ALL) return { ...view, note: '' };
     const next = coreView(view.sites, view.links, siteValue, coreName);
@@ -246,11 +275,11 @@ export default function Topology() {
                     aria-label={node.device.sysName || node.device.ip}
                     aria-pressed={on}
                     className="cursor-pointer"
-                    onClick={() => setSelected((current) => (current === node.device.ip ? null : node.device.ip))}
+                    onClick={() => toggleSelected(node.device.ip)}
                     onKeyDown={(event) => {
                       if (event.key === 'Enter' || event.key === ' ') {
                         event.preventDefault();
-                        setSelected((current) => (current === node.device.ip ? null : node.device.ip));
+                        toggleSelected(node.device.ip);
                       }
                     }}
                   >

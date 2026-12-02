@@ -484,12 +484,21 @@ export type StackPort = {
 
 export type StackSensor = { kind: string; name: string; memberId: number | null; entPhysicalIndex?: string };
 
+export type StackCable = {
+  fromMember: number;
+  toMember: number;
+  fromPort: string;
+  toPort: string;
+  operStatus: number;
+};
+
 export type DeviceStack = {
   count: number;
   ring: string;
   members: StackMember[];
   links: StackPort[];
   ports: StackPort[];
+  cables?: StackCable[];
   sensors: StackSensor[];
   at?: number;
   source?: string;
